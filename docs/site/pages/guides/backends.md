@@ -15,11 +15,11 @@ flowchart TB
   one ~~~ redis ~~~ sql
 ```
 
-| Backend | Evicts by | `Wait` | Minted cursors increase |
+| Backend | Evicts by | `Wait` | Stores entries in |
 |---|---|---|---|
-| `MemoryLog` | count per stream | channel wake-up | across all streams |
-| `ekredis.Log` | count per stream | `XREAD BLOCK` | within each stream |
-| `ekgorm.Log` | TTL, with a `Sweeper` | polls `Latest` | across all streams |
+| `MemoryLog` | count per stream | channel wake-up | a sorted slice per stream |
+| `ekredis.Log` | count per stream | pubsub from each Append | a sorted set and two hashes |
+| `ekgorm.Log` | TTL, with a `Sweeper` | polls the Version | an entries table and a streams table |
 
 ## Choosing a backend
 
@@ -37,8 +37,8 @@ A Redis Log trims on Append. A SQL Log waits for `TTL` and a `Sweeper`.
 
 | Setting | Backend | Effect |
 |---|---|---|
-| `MemoryOptions.MaxPerStream` | memory | keep the newest N per stream |
-| `ekredis.LogOptions.MaxPerStream` | Redis | keep the newest N per stream |
+| `MemoryOptions.MaxPerStream` | memory | keep the N highest cursors per stream |
+| `ekredis.LogOptions.MaxPerStream` | Redis | keep the N highest cursors per stream |
 | `ekgorm.LogOptions.TTL` | SQL | each row expires after this long |
 
 ## Item 2: Pair a SQL Log with a Redis Bus

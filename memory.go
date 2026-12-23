@@ -2,120 +2,161 @@ package eventkit
 
 import (
 	"context"
+	"sort"
 	"sync"
 )
 
-// MemoryLog is the in-process Log. Each stream keeps entries in append
-// order, up to MaxPerStream, dropping the oldest past the cap. A process
-// restart loses everything, so it suits one replica, tests, and the live
-// tail in front of a durable store.
+// MemoryLog is the in-process Log. Each stream keeps entries in cursor
+// order, up to MaxPerStream, dropping the lowest cursors past the cap. A
+// process restart loses everything, so it suits one replica, tests, and
+// the live tail in front of a durable store.
 //
-// Minted cursors come from one counter shared by every stream of the
-// MemoryLog, so two streams never share a minted cursor.
+// Minted cursors count 1, 2, 3, … per stream through EncodeUint64.
 type MemoryLog[T any] struct {
 	mu      sync.Mutex
 	streams map[string]*memStream[T]
 	max     int
-	seq     int64
+	rules   Rules
 }
 
 type memStream[T any] struct {
-	entries []memEntry[T]
-	// floor is the newest cursor removed by eviction or Truncate. A Read
-	// at or below it reports Truncated.
-	floor    int64
+	// entries are sorted by cursor. Equal cursors keep append order.
+	entries []Entry[T]
+	// ids maps each kept entry's ID to its cursor.
+	ids     map[string]string
+	version int64
+	mint    uint64
+	// top is the highest cursor the stream has held, kept through
+	// eviction and Truncate.
+	top    string
+	hasTop bool
+	// floor is the highest cursor removed by eviction or Truncate. A Read
+	// from at or below it reports Truncated.
+	floor    string
 	hasFloor bool
 	// wake is closed and replaced on every Append, waking Waits.
 	wake chan struct{}
-}
-
-type memEntry[T any] struct {
-	cursor string
-	n      int64
-	value  T
 }
 
 // MemoryOptions configures a MemoryLog.
 type MemoryOptions struct {
 	// MaxPerStream caps the entries each stream keeps. 0 keeps them all.
 	MaxPerStream int
+
+	// Rules are the cursor checks Append runs.
+	Rules Rules
 }
 
 // NewMemoryLog returns an empty MemoryLog.
 func NewMemoryLog[T any](opts MemoryOptions) *MemoryLog[T] {
-	return &MemoryLog[T]{streams: map[string]*memStream[T]{}, max: opts.MaxPerStream}
+	return &MemoryLog[T]{streams: map[string]*memStream[T]{}, max: opts.MaxPerStream, rules: opts.Rules}
 }
+
+// Rules implements Log.
+func (l *MemoryLog[T]) Rules() Rules { return l.rules }
 
 // streamLocked returns the named stream, creating it when create is set.
 // It returns nil for a missing stream otherwise. Caller holds l.mu.
 func (l *MemoryLog[T]) streamLocked(name string, create bool) *memStream[T] {
 	s := l.streams[name]
 	if s == nil && create {
-		s = &memStream[T]{wake: make(chan struct{})}
+		s = &memStream[T]{ids: map[string]string{}, wake: make(chan struct{})}
 		l.streams[name] = s
 	}
 	return s
 }
 
+// lowerBound returns the index of the first entry with a cursor >= c.
+func (s *memStream[T]) lowerBound(c string) int {
+	return sort.Search(len(s.entries), func(i int) bool { return s.entries[i].Cursor >= c })
+}
+
+// upperBound returns the index of the first entry with a cursor > c.
+func (s *memStream[T]) upperBound(c string) int {
+	return sort.Search(len(s.entries), func(i int) bool { return s.entries[i].Cursor > c })
+}
+
+// raiseFloor records c as removed when it is above the current floor.
+func (s *memStream[T]) raiseFloor(c string) {
+	if !s.hasFloor || c > s.floor {
+		s.floor, s.hasFloor = c, true
+	}
+}
+
 // Append implements Log.
 func (l *MemoryLog[T]) Append(_ context.Context, req AppendRequest[T]) (AppendResponse, error) {
+	if err := CheckAppend(req); err != nil {
+		return AppendResponse{}, err
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cursor := req.Cursor
-	var n int64
+	s := l.streamLocked(req.Stream, true)
+	if c, ok := s.ids[req.ID]; ok && req.ID != "" {
+		return AppendResponse{ID: req.ID, Cursor: c, Duplicate: true}, nil
+	}
+	id, cursor, mint := req.ID, req.Cursor, s.mint
+	if id == "" {
+		id = NewID()
+	}
 	if cursor == "" {
-		l.seq++
-		n = l.seq
-		cursor = FormatCursor(n)
-	} else {
-		var err error
-		if n, err = ParseCursor(cursor); err != nil {
-			return AppendResponse{}, err
+		mint++
+		cursor = EncodeUint64(mint)
+	}
+	if l.rules.InOrder && s.hasTop && cursor < s.top {
+		return AppendResponse{}, ErrCursorOutOfOrder
+	}
+	if l.rules.Unique {
+		if i := s.lowerBound(cursor); i < len(s.entries) && s.entries[i].Cursor == cursor {
+			return AppendResponse{}, ErrCursorTaken
 		}
 	}
-	s := l.streamLocked(req.Stream, true)
-	s.entries = append(s.entries, memEntry[T]{cursor: cursor, n: n, value: req.Value})
+	at := s.upperBound(cursor)
+	s.entries = append(s.entries, Entry[T]{})
+	copy(s.entries[at+1:], s.entries[at:])
+	s.entries[at] = Entry[T]{ID: id, Cursor: cursor, Value: req.Value}
+	s.ids[id] = cursor
+	s.mint = mint
+	s.version++
+	if !s.hasTop || cursor > s.top {
+		s.top, s.hasTop = cursor, true
+	}
 	if l.max > 0 && len(s.entries) > l.max {
 		drop := len(s.entries) - l.max
-		s.floor, s.hasFloor = s.entries[drop-1].n, true
-		s.entries = append([]memEntry[T](nil), s.entries[drop:]...)
+		for _, e := range s.entries[:drop] {
+			delete(s.ids, e.ID)
+		}
+		s.raiseFloor(s.entries[drop-1].Cursor)
+		s.entries = append([]Entry[T](nil), s.entries[drop:]...)
 	}
 	close(s.wake)
 	s.wake = make(chan struct{})
-	return AppendResponse{Cursor: cursor}, nil
+	return AppendResponse{ID: id, Cursor: cursor}, nil
 }
 
 // Read implements Log.
 func (l *MemoryLog[T]) Read(_ context.Context, req ReadRequest) (ReadResponse[T], error) {
-	after, err := ParseCursor(req.After)
-	if err != nil {
+	if err := CheckCursor(req.From); err != nil {
 		return ReadResponse[T]{}, err
 	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 1
-	}
+	limit := max(req.Limit, 1)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := ReadResponse[T]{Next: req.After}
 	s := l.streamLocked(req.Stream, false)
 	if s == nil {
-		return out, nil
+		return ReadResponse[T]{}, nil
 	}
-	for _, e := range s.entries {
-		if req.After != "" && e.n <= after {
-			continue
-		}
-		out.Entries = append(out.Entries, Entry[T]{Cursor: e.cursor, Value: e.value})
-		out.Next = e.cursor
-		if len(out.Entries) >= limit {
+	out := ReadResponse[T]{Version: s.version}
+	counted := 0
+	for _, e := range s.entries[s.lowerBound(req.From):] {
+		if counted >= limit && e.Cursor != out.Entries[len(out.Entries)-1].Cursor {
 			break
 		}
+		out.Entries = append(out.Entries, e)
+		if req.From == "" || e.Cursor != req.From {
+			counted++
+		}
 	}
-	if len(out.Entries) == 0 && len(s.entries) > 0 {
-		out.Next = s.entries[len(s.entries)-1].cursor
-	}
-	out.Truncated = req.After != "" && s.hasFloor && after <= s.floor
+	out.Truncated = req.From != "" && s.hasFloor && req.From <= s.floor
 	return out, nil
 }
 
@@ -131,14 +172,10 @@ func (l *MemoryLog[T]) Tail(_ context.Context, req TailRequest) (TailResponse[T]
 		return TailResponse[T]{}, nil
 	}
 	start := max(len(s.entries)-req.N, 0)
-	out := make([]Entry[T], 0, len(s.entries)-start)
-	for _, e := range s.entries[start:] {
-		out = append(out, Entry[T]{Cursor: e.cursor, Value: e.value})
-	}
-	return TailResponse[T]{Entries: out}, nil
+	return TailResponse[T]{Entries: append([]Entry[T](nil), s.entries[start:]...)}, nil
 }
 
-// Latest implements Log. It returns the cursor of the entry appended last.
+// Latest implements Log.
 func (l *MemoryLog[T]) Latest(_ context.Context, req LatestRequest) (LatestResponse, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -146,14 +183,12 @@ func (l *MemoryLog[T]) Latest(_ context.Context, req LatestRequest) (LatestRespo
 	if s == nil || len(s.entries) == 0 {
 		return LatestResponse{}, nil
 	}
-	return LatestResponse{Cursor: s.entries[len(s.entries)-1].cursor}, nil
+	return LatestResponse{Cursor: s.entries[len(s.entries)-1].Cursor}, nil
 }
 
-// Truncate implements Log. It removes the leading run of entries whose
-// cursor is <= Through, and stops at the first entry past it.
+// Truncate implements Log.
 func (l *MemoryLog[T]) Truncate(_ context.Context, req TruncateRequest) (TruncateResponse, error) {
-	through, err := ParseCursor(req.Through)
-	if err != nil {
+	if err := CheckCursor(req.Through); err != nil {
 		return TruncateResponse{}, err
 	}
 	l.mu.Lock()
@@ -162,33 +197,34 @@ func (l *MemoryLog[T]) Truncate(_ context.Context, req TruncateRequest) (Truncat
 	if s == nil {
 		return TruncateResponse{}, nil
 	}
+	cut := len(s.entries)
+	if req.Through != "" {
+		cut = s.upperBound(req.Through)
+	}
+	if cut == 0 {
+		return TruncateResponse{}, nil
+	}
+	for _, e := range s.entries[:cut] {
+		delete(s.ids, e.ID)
+	}
 	if req.Through == "" {
-		removed := len(s.entries)
-		s.entries, s.floor, s.hasFloor = nil, 0, false
-		return TruncateResponse{Removed: removed}, nil
+		s.raiseFloor(s.top)
+	} else {
+		s.raiseFloor(s.entries[cut-1].Cursor)
 	}
-	cut := 0
-	for cut < len(s.entries) && s.entries[cut].n <= through {
-		s.floor, s.hasFloor = s.entries[cut].n, true
-		cut++
-	}
-	s.entries = append([]memEntry[T](nil), s.entries[cut:]...)
+	s.entries = append([]Entry[T](nil), s.entries[cut:]...)
 	return TruncateResponse{Removed: cut}, nil
 }
 
 // Wait implements Log.
 func (l *MemoryLog[T]) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
-	after, err := ParseCursor(req.After)
-	if err != nil {
-		return WaitResponse{}, err
-	}
 	for {
 		l.mu.Lock()
 		s := l.streamLocked(req.Stream, true)
-		if n := len(s.entries); n > 0 && (req.After == "" || s.entries[n-1].n > after) {
-			latest := s.entries[n-1].cursor
+		if s.version > req.After {
+			v := s.version
 			l.mu.Unlock()
-			return WaitResponse{Latest: latest}, nil
+			return WaitResponse{Version: v}, nil
 		}
 		wake := s.wake
 		l.mu.Unlock()

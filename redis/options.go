@@ -1,4 +1,4 @@
-// Package ekredis puts eventkit's Log on Redis Streams and its Bus on
+// Package ekredis puts eventkit's Log in Redis sorted sets and its Bus on
 // Redis pubsub. Every process pointed at the same Redis shares the
 // streams and the channels.
 package ekredis

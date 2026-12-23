@@ -63,7 +63,44 @@ func (s *Sweeper) Run(ctx context.Context) error {
 }
 
 // SweepOnce deletes rows whose expiry has passed and returns how many.
+// It works one stream at a time. For each, it locks the stream's row,
+// deletes the expired entries and raises the stream's floor to the
+// highest cursor it removed. A reader from an older cursor then sees
+// Truncated.
 func (s *Sweeper) SweepOnce(ctx context.Context) (int64, error) {
-	res := s.db.WithContext(ctx).Table(s.table).Where("expires_at < ?", time.Now()).Delete(&row{})
-	return res.RowsAffected, res.Error
+	now := time.Now()
+	db := s.db.WithContext(ctx)
+	var streams []string
+	if err := db.Table(s.table).Distinct("stream").Where("expires_at < ?", now).Pluck("stream", &streams).Error; err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, stream := range streams {
+		err := db.Transaction(func(tx *gorm.DB) error {
+			st, err := lockStream(tx, streamsTable(s.table), stream)
+			if err != nil {
+				return err
+			}
+			expired := func() *gorm.DB {
+				return tx.Table(s.table).Where("stream = ? AND expires_at < ?", stream, now)
+			}
+			var last []row
+			if err := expired().Select("cursor").Order("cursor DESC").Limit(1).Find(&last).Error; err != nil {
+				return err
+			}
+			if len(last) == 0 {
+				return nil
+			}
+			res := expired().Delete(&row{})
+			if res.Error != nil {
+				return res.Error
+			}
+			total += res.RowsAffected
+			return raiseFloor(tx, streamsTable(s.table), st, last[0].Cursor)
+		})
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }

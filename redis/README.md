@@ -1,6 +1,6 @@
 # ekredis
 
-`github.com/panyam/eventkit/redis` puts eventkit's `Log` on Redis Streams and its `Bus` on Redis
+`github.com/panyam/eventkit/redis` puts eventkit's `Log` in Redis sorted sets and its `Bus` on Redis
 pubsub. Every process pointed at the same Redis shares the streams and the channels.
 
 ```bash
@@ -54,9 +54,10 @@ func Start(ctx context.Context, rdb *redis.Client, deliver func(Message)) (*ekre
 
 | `LogOptions` field | Default | Meaning |
 |---|---|---|
-| `MaxPerStream` | 0, keep all | Append trims each stream to this length |
+| `MaxPerStream` | 0, keep all | Append drops the lowest cursors past this length |
+| `Rules` | none | the cursor checks Append runs |
 | `Codec` | `JSONCodec` | encodes values to bytes |
-| `WaitStep` | 1s | longest single `XREAD BLOCK` inside `Wait` |
+| `WaitStep` | 1s | longest block inside `Wait` before it rechecks the Version |
 
 | `BusOptions` field | Default | Meaning |
 |---|---|---|
@@ -68,30 +69,31 @@ func Start(ctx context.Context, rdb *redis.Client, deliver func(Message)) (*ekre
 
 ```mermaid
 flowchart TB
-  A[replica A] -- "Append: one Lua script" --> L[("chat:log:{room1}<br/>log-top, log-floor")]
-  A -- "Publish rooms" --> C(("chat.rooms"))
-  C -- "every other replica" --> B[replica B]
-  B -- "Read after its cursor" --> L
+  A[replica A] -- "Append: one Lua script" --> L[("chat:log:{room1}<br/>log-ids, log-vals, log-meta")]
+  L -- "PUBLISH Version" --> W(("chat:log-wake:{room1}"))
+  W -- "wakes Wait" --> B[replica B]
+  B -- "Read from its cursor" --> L
 ```
 
 | What | Key or channel |
 |---|---|
-| stream `S` entries | `<Prefix>:log:{S}`, a Redis stream |
-| highest cursor appended to `S` | `<Prefix>:log-top:{S}` |
-| newest cursor removed from `S` | `<Prefix>:log-floor:{S}` |
+| stream `S` entries, by cursor | `<Prefix>:log:{S}`, a sorted set with every score 0 |
+| ID to member | `<Prefix>:log-ids:{S}`, a hash |
+| ID to encoded value | `<Prefix>:log-vals:{S}`, a hash |
+| version, top, floor, mint counter | `<Prefix>:log-meta:{S}`, a hash |
+| Append wake-ups for `S` | `<Prefix>:log-wake:{S}` |
 | Bus topic `T` | `<Prefix>.<T>` |
 
-The `{S}` hash tag puts a stream's three keys in one cluster slot. Append and Truncate each run as
-one Lua script.
+The `{S}` hash tag puts a stream's keys in one cluster slot. Append, Read, Tail and Truncate each
+run as one Lua script.
 
 ## Cursors
 
-Cursor `C` is stream entry ID `C-1`. Minted cursors count 1, 2, 3 within each stream.
+A sorted-set member is cursor, NUL, seq, NUL, ID. Every score is 0, so `ZRANGEBYLEX` reads by cursor.
+The seq is the stream's Version at the Append, so equal cursors keep append order. A cursor or an ID
+may not contain a NUL byte.
 
-A caller's cursor must be above the stream's highest cursor, since a Redis stream can't take a lower
-ID. Append returns `eventkit.ErrBadCursor` otherwise.
-
-Cursors pass through Lua numbers. A Lua number holds integers exactly up to 2^53.
+Minted cursors count 1, 2, 3 within each stream, through `eventkit.EncodeUint64`.
 
 ## Testing
 

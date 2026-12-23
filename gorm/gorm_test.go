@@ -31,6 +31,11 @@ func databases(t *testing.T) map[string]func(*testing.T) *gorm.DB {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Appends to one stream wait on its row lock, each holding a
+			// connection. Cap the pool below the server's 100.
+			sqlDB, _ := db.DB()
+			sqlDB.SetMaxOpenConns(20)
+			t.Cleanup(func() { _ = sqlDB.Close() })
 			return db
 		}
 	}
@@ -52,15 +57,15 @@ func openSQLite(t *testing.T) *gorm.DB {
 
 // newLog gives each subtest its own table, so Postgres runs share one
 // database without seeing each other's rows.
-func newLog(open func(*testing.T) *gorm.DB) func(*testing.T) eventkit.Log[string] {
-	return func(t *testing.T) eventkit.Log[string] {
+func newLog(open func(*testing.T) *gorm.DB) conformance.NewLogFunc {
+	return func(t *testing.T, rules eventkit.Rules) eventkit.Log[string] {
 		db := open(t)
 		table := fmt.Sprintf("eventkit_log_test_%d_%d", os.Getpid(), tableSeq.Add(1))
-		l, err := ekgorm.NewLog(db, ekgorm.LogOptions[string]{Table: table, PollInterval: 10 * time.Millisecond})
+		l, err := ekgorm.NewLog(db, ekgorm.LogOptions[string]{Table: table, Rules: rules, PollInterval: 10 * time.Millisecond})
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = db.Migrator().DropTable(table) })
+		t.Cleanup(func() { _ = db.Migrator().DropTable(table, table+"_streams") })
 		return l
 	}
 }
@@ -68,7 +73,7 @@ func newLog(open func(*testing.T) *gorm.DB) func(*testing.T) eventkit.Log[string
 func TestLog(t *testing.T) {
 	for name, open := range databases(t) {
 		t.Run(name, func(t *testing.T) {
-			conformance.RunLog(t, newLog(open), conformance.LogOptions{AnyOrderCursors: true})
+			conformance.RunLog(t, newLog(open), conformance.LogOptions{})
 		})
 	}
 }
@@ -84,9 +89,14 @@ func TestSweeperRemovesExpiredRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
+	var minted string
 	for _, lg := range []*ekgorm.Log[string]{l, keep} {
-		if _, err := lg.Append(ctx, eventkit.AppendRequest[string]{Stream: "s", Value: "v"}); err != nil {
+		resp, err := lg.Append(ctx, eventkit.AppendRequest[string]{Stream: "s", Value: "v"})
+		if err != nil {
 			t.Fatal(err)
+		}
+		if lg == l {
+			minted = resp.Cursor
 		}
 	}
 	time.Sleep(5 * time.Millisecond)
@@ -96,6 +106,9 @@ func TestSweeperRemovesExpiredRows(t *testing.T) {
 	}
 	if got, _ := l.Latest(ctx, eventkit.LatestRequest{Stream: "s"}); got.Cursor != "" {
 		t.Fatalf("expired row survived: Latest = %q", got.Cursor)
+	}
+	if got, _ := l.Read(ctx, eventkit.ReadRequest{Stream: "s", From: minted}); !got.Truncated {
+		t.Fatal("Read from a swept cursor isn't Truncated")
 	}
 	if n, _ := ekgorm.NewSweeper(db, ekgorm.SweeperOptions{Table: "kept"}).SweepOnce(ctx); n != 0 {
 		t.Fatalf("swept %d rows with no TTL", n)

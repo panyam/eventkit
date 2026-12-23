@@ -2,99 +2,138 @@ package eventkit
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
-	"strconv"
+	"strings"
 )
 
-// Log is an append-only, cursored log split into named streams. A reader
-// that has seen cursor C asks for everything after C and gets each later
-// entry once, in append order, even when it reconnects to a different
-// process sharing the same backend.
+// Log is an append-only log split into named streams. Each entry has an
+// ID and a cursor, and the two do different jobs.
 //
-// Cursors are base-10 int64 strings, compared numerically ("100" sorts
-// after "9"). The empty cursor sits before the first entry. Within a
-// stream, cursors increase in append order. Minted cursors increase within a
-// stream and never repeat; some backends share one counter across
-// streams, and callers mustn't rely on that. A Log mints the cursor when
-// AppendRequest.Cursor is empty; otherwise it stores the caller's cursor
-// as given. Don't mix the two in one stream: a minted cursor can collide
-// with a caller's.
+// The ID tells entries apart. It is unique within a stream. The writer
+// picks it, or the Log mints one when AppendRequest.ID is empty. An
+// Append with an ID the stream still holds stores nothing and returns the
+// stored entry, so a writer can retry an Append that timed out. Once an
+// entry is evicted or truncated, its ID can come back as a new entry.
+//
+// The cursor orders the stream. Cursors compare as bytes, and ties are
+// allowed. The writer picks it, or a layer above the Log does, or the Log
+// mints one when AppendRequest.Cursor is empty. Entries with equal
+// cursors keep their append order. EncodeUint64 and EncodeTime build
+// cursors whose byte order matches their numeric order.
+//
+// A Read returns entries at or after a cursor. A reader resumes from the
+// last cursor it read and drops the IDs it already saw there. Advance
+// does that bookkeeping. Ties then come back as duplicates the reader
+// drops, and none are lost.
+//
+// A reader misses an entry that arrives with a cursor below its position.
+// A Log with Rules.InOrder rejects such an Append. Without it, a writer
+// layer with skewed clocks resumes from a cursor some way back and drops
+// what it has seen. An entry later than that window is missed.
+//
+// Neither an ID nor a cursor may contain a NUL byte.
 //
 // Every method takes a context and a request struct and returns a
-// response struct (CONVENTIONS.md). The error is for storage failures
-// only. Routine absence shows up in the response: an empty Latest, no
-// entries, Truncated.
+// response struct (CONVENTIONS.md). The error is for storage failures and
+// rejected Appends. Routine absence shows up in the response: an empty
+// Latest, no entries, Truncated.
 //
 // Implementations are safe for concurrent use.
 type Log[T any] interface {
-	// Append adds one entry to a stream and returns its cursor.
+	// Append adds one entry to a stream. It returns ErrCursorOutOfOrder
+	// or ErrCursorTaken when the cursor breaks the Log's Rules, and
+	// ErrBadCursor or ErrBadID for a NUL byte.
 	Append(ctx context.Context, req AppendRequest[T]) (AppendResponse, error)
 
-	// Read returns up to Limit entries whose cursor is strictly greater
-	// than After, oldest first. After == "" reads from the start of what
-	// the stream retains.
+	// Read returns entries whose cursor is at or after From, in cursor
+	// order. From == "" reads from the start of what the stream keeps.
 	//
-	// Next is the cursor to pass on the following Read: the last
-	// returned entry's cursor, or Latest when nothing matched and the
-	// stream has entries, or After unchanged when the stream is empty.
+	// Limit caps the entries with a cursor after From. Every entry at
+	// From comes back on top of that, and a page never ends partway
+	// through one cursor's entries. A reader at From therefore gets past
+	// it once something newer exists.
 	//
-	// Truncated is true when entries after After may have been removed
-	// by eviction or Truncate, so the reader can't resume without a gap.
-	// Backends may report it conservatively: a reader whose After equals
-	// the newest removed cursor can see Truncated even though it missed
-	// nothing.
+	// Truncated is true when entries at or after From may have been
+	// removed by eviction or Truncate, so the reader can't resume
+	// without a gap.
 	Read(ctx context.Context, req ReadRequest) (ReadResponse[T], error)
 
-	// Tail returns the newest N entries of a stream, oldest first. It
+	// Tail returns the newest N entries of a stream in cursor order. It
 	// returns fewer when the stream holds fewer, and none when N <= 0.
 	Tail(ctx context.Context, req TailRequest) (TailResponse[T], error)
 
-	// Latest returns the newest cursor in a stream, or "" when the
+	// Latest returns the highest cursor in a stream, or "" when the
 	// stream holds no entries.
 	Latest(ctx context.Context, req LatestRequest) (LatestResponse, error)
 
 	// Truncate removes entries whose cursor is <= Through. Through == ""
-	// removes the whole stream. Removed may be approximate on backends
-	// that can't count exactly.
+	// removes every entry in the stream. Either way the stream keeps its
+	// Version and its highest cursor. A reader holding an old cursor
+	// then sees Truncated, and Rules.InOrder still applies.
 	Truncate(ctx context.Context, req TruncateRequest) (TruncateResponse, error)
 
-	// Wait blocks until the stream's newest cursor is greater than
-	// After, then returns it. It returns ctx.Err() when ctx ends first.
-	// A Wait that returns doesn't promise a Read will see the entry: a
-	// Truncate can remove it in between.
+	// Wait blocks until the stream's Version passes After, then returns
+	// the Version. It returns ctx.Err() when ctx ends first. Every Append
+	// raises the Version, so an entry with a cursor below the reader's
+	// position wakes it too.
 	Wait(ctx context.Context, req WaitRequest) (WaitResponse, error)
+
+	// Rules returns the cursor rules this Log enforces.
+	Rules() Rules
 }
 
-// Entry is one stored value with its cursor.
+// Rules are the checks a Log runs on a writer's cursor. A backend takes
+// them as an option. Minted cursors increase within a stream, so they
+// meet both rules unless the stream mixes minted and writer cursors.
+type Rules struct {
+	// InOrder rejects a cursor below the highest the stream has held,
+	// with ErrCursorOutOfOrder. Readers then never miss an entry.
+	InOrder bool
+
+	// Unique rejects a cursor the stream already holds, with
+	// ErrCursorTaken. Ties can't happen then.
+	Unique bool
+}
+
+// Entry is one stored value with its ID and cursor.
 type Entry[T any] struct {
+	ID     string
 	Cursor string
 	Value  T
 }
 
-// AppendRequest gives the stream and the value. Cursor is optional: empty
+// AppendRequest gives the stream and the value. An empty ID or Cursor
 // asks the Log to mint one.
 type AppendRequest[T any] struct {
 	Stream string
+	ID     string
 	Cursor string
 	Value  T
 }
 
-// AppendResponse has the stored cursor, minted or the caller's.
+// AppendResponse has the stored entry's ID and cursor. Duplicate is true
+// when the stream already held the ID. The Log stored nothing then, and
+// ID and Cursor are the earlier entry's.
 type AppendResponse struct {
-	Cursor string
+	ID        string
+	Cursor    string
+	Duplicate bool
 }
 
-// ReadRequest asks for entries after a cursor. Limit <= 0 reads one entry.
+// ReadRequest asks for entries at or after From. Limit <= 0 means 1.
 type ReadRequest struct {
 	Stream string
-	After  string
+	From   string
 	Limit  int
 }
 
-// ReadResponse has a page of entries and the cursor to resume from.
+// ReadResponse has a page of entries. Version is the stream's Version
+// when the Read began, for a following Wait.
 type ReadResponse[T any] struct {
 	Entries   []Entry[T]
-	Next      string
+	Version   int64
 	Truncated bool
 }
 
@@ -104,7 +143,7 @@ type TailRequest struct {
 	N      int
 }
 
-// TailResponse has the newest entries, oldest first.
+// TailResponse has the newest entries in cursor order.
 type TailResponse[T any] struct {
 	Entries []Entry[T]
 }
@@ -114,13 +153,13 @@ type LatestRequest struct {
 	Stream string
 }
 
-// LatestResponse has the stream's newest cursor, or "".
+// LatestResponse has the stream's highest cursor, or "".
 type LatestResponse struct {
 	Cursor string
 }
 
-// TruncateRequest removes entries through a cursor, or the whole stream
-// when Through is "".
+// TruncateRequest removes entries through a cursor, or every entry when
+// Through is "".
 type TruncateRequest struct {
 	Stream  string
 	Through string
@@ -131,34 +170,97 @@ type TruncateResponse struct {
 	Removed int
 }
 
-// WaitRequest waits for an entry after a cursor.
+// WaitRequest waits for the stream's Version to pass After. A Version
+// comes from ReadResponse or an earlier WaitResponse. A stream nobody
+// has appended to has Version 0.
 type WaitRequest struct {
 	Stream string
-	After  string
+	After  int64
 }
 
-// WaitResponse has the newest cursor once it passed After.
+// WaitResponse has the stream's Version once it passed After.
 type WaitResponse struct {
-	Latest string
+	Version int64
 }
 
-// ErrBadCursor is returned when a cursor isn't a non-negative base-10
-// integer.
-var ErrBadCursor = errors.New("eventkit: cursor is not a non-negative base-10 integer")
+var (
+	// ErrCursorOutOfOrder is returned by Append on a Log with
+	// Rules.InOrder when the cursor is below the stream's highest.
+	ErrCursorOutOfOrder = errors.New("eventkit: cursor is below the stream's highest")
 
-// ParseCursor returns a cursor's numeric value. The empty cursor is 0.
-func ParseCursor(c string) (int64, error) {
-	if c == "" {
-		return 0, nil
+	// ErrCursorTaken is returned by Append on a Log with Rules.Unique
+	// when the stream already holds the cursor.
+	ErrCursorTaken = errors.New("eventkit: cursor is already in the stream")
+
+	// ErrBadCursor is returned when a cursor contains a NUL byte.
+	ErrBadCursor = errors.New("eventkit: cursor contains a NUL byte")
+
+	// ErrBadID is returned when an ID contains a NUL byte.
+	ErrBadID = errors.New("eventkit: ID contains a NUL byte")
+)
+
+// CheckAppend returns ErrBadCursor or ErrBadID when the request's cursor
+// or ID contains a NUL byte. Backends call it first in Append.
+func CheckAppend[T any](req AppendRequest[T]) error {
+	if err := CheckCursor(req.Cursor); err != nil {
+		return err
 	}
-	n, err := strconv.ParseInt(c, 10, 64)
-	if err != nil || n < 0 {
-		return 0, ErrBadCursor
+	if strings.IndexByte(req.ID, 0) >= 0 {
+		return ErrBadID
 	}
-	return n, nil
+	return nil
 }
 
-// FormatCursor renders a cursor value.
-func FormatCursor(n int64) string {
-	return strconv.FormatInt(n, 10)
+// CheckCursor returns ErrBadCursor when c contains a NUL byte.
+func CheckCursor(c string) error {
+	if strings.IndexByte(c, 0) >= 0 {
+		return ErrBadCursor
+	}
+	return nil
+}
+
+// NewID returns a random 16-byte hex string. Backends mint entry IDs with
+// it, so a minted ID needs no shared counter.
+func NewID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// Position is where a reader resumes: the last cursor it read, and the
+// IDs it saw at that cursor.
+type Position struct {
+	Cursor string
+	Seen   []string
+}
+
+// Advance drops the entries a reader at p already saw. It returns the
+// rest with the reader's new Position. Pass the new Position's Cursor as
+// the next ReadRequest.From.
+//
+// Advance tracks ties at one cursor. A reader that resumes from a cursor
+// further back, to cover late entries, keeps its own set of seen IDs.
+// Entries below p.Cursor pass through and leave the Position alone.
+func Advance[T any](p Position, entries []Entry[T]) (Position, []Entry[T]) {
+	seen := make(map[string]bool, len(p.Seen))
+	for _, id := range p.Seen {
+		seen[id] = true
+	}
+	next := Position{Cursor: p.Cursor, Seen: append([]string(nil), p.Seen...)}
+	var out []Entry[T]
+	for _, e := range entries {
+		if e.Cursor == next.Cursor && seen[e.ID] {
+			continue
+		}
+		out = append(out, e)
+		switch {
+		case e.Cursor > next.Cursor:
+			next.Cursor, next.Seen = e.Cursor, []string{e.ID}
+			seen = map[string]bool{e.ID: true}
+		case e.Cursor == next.Cursor:
+			next.Seen = append(next.Seen, e.ID)
+			seen[e.ID] = true
+		}
+	}
+	return next, out
 }

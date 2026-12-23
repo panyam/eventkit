@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,39 +13,44 @@ import (
 	"github.com/panyam/eventkit"
 )
 
-// Log is an eventkit.Log on Redis Streams. Each stream S has three keys,
-// all with the hash tag {S} so they share a cluster slot:
+// Log is an eventkit.Log on Redis. Each stream S has four keys and a
+// channel, all with the hash tag {S} so they share a cluster slot:
 //
-//   - "<Prefix>:log:{S}" is the Redis stream. Cursor C is entry ID "C-1".
-//   - "<Prefix>:log-top:{S}" holds the highest cursor ever appended.
-//   - "<Prefix>:log-floor:{S}" holds the newest cursor removed by
-//     trimming or Truncate.
+//   - "<Prefix>:log:{S}" is a sorted set with every score 0, so it sorts
+//     by member bytes. A member is cursor NUL seq NUL id, where seq is
+//     the stream's Version at the Append. Equal cursors then keep append
+//     order, and ZRANGEBYLEX reads by cursor.
+//   - "<Prefix>:log-ids:{S}" maps each kept ID to its member.
+//   - "<Prefix>:log-vals:{S}" maps each kept ID to its encoded value.
+//   - "<Prefix>:log-meta:{S}" holds version, top (the highest cursor the
+//     stream has held), floor (the highest cursor removed) and mint.
+//   - Append publishes the new Version on "<Prefix>:log-wake:{S}".
 //
-// Caller cursors must increase within a stream, because a Redis stream
-// can't take an ID below its last one. Append rejects a cursor at or
-// below the stream's top. Minted cursors count 1, 2, 3, … per stream.
-// Truncating a whole stream keeps its top, so later cursors still
-// increase.
-//
-// Cursors go through Lua numbers, which hold integers exactly up to 2^53.
+// Each method that writes or needs a consistent view runs one Lua script.
+// Wait subscribes to the channel, then checks the Version.
 type Log[T any] struct {
 	opts  Options
 	codec Codec[T]
 	max   int64
 	step  time.Duration
+	rules eventkit.Rules
 }
 
 // LogOptions configures a Log.
 type LogOptions[T any] struct {
-	// MaxPerStream caps each stream's length. Append trims the oldest
-	// entries past it. 0 keeps them all.
+	// MaxPerStream caps each stream's length. Append removes the lowest
+	// cursors past it. 0 keeps them all.
 	MaxPerStream int64
+
+	// Rules are the cursor checks Append runs.
+	Rules eventkit.Rules
 
 	// Codec encodes values. The default is JSONCodec.
 	Codec Codec[T]
 
-	// WaitStep bounds each blocking XREAD inside Wait, so Wait notices a
-	// cancelled context within one step. The default is one second.
+	// WaitStep bounds each block inside Wait. Wait rechecks the Version
+	// after each step, so a lost publish costs at most one step. The
+	// default is one second.
 	WaitStep time.Duration
 }
 
@@ -59,118 +65,238 @@ func NewLog[T any](opts Options, lopts LogOptions[T]) (*Log[T], error) {
 	if lopts.WaitStep <= 0 {
 		lopts.WaitStep = time.Second
 	}
-	return &Log[T]{opts: opts.withDefaults(), codec: lopts.Codec, max: lopts.MaxPerStream, step: lopts.WaitStep}, nil
+	return &Log[T]{opts: opts.withDefaults(), codec: lopts.Codec, max: lopts.MaxPerStream, step: lopts.WaitStep, rules: lopts.Rules}, nil
 }
 
-func (l *Log[T]) keys(stream string) (log, top, floor string) {
+// Rules implements eventkit.Log.
+func (l *Log[T]) Rules() eventkit.Rules { return l.rules }
+
+type streamKeys struct{ set, ids, vals, meta, wake string }
+
+func (l *Log[T]) keys(stream string) streamKeys {
 	tag := "{" + stream + "}"
 	p := l.opts.Prefix
-	return p + ":log:" + tag, p + ":log-top:" + tag, p + ":log-floor:" + tag
+	return streamKeys{
+		set:  p + ":log:" + tag,
+		ids:  p + ":log-ids:" + tag,
+		vals: p + ":log-vals:" + tag,
+		meta: p + ":log-meta:" + tag,
+		wake: p + ":log-wake:" + tag,
+	}
 }
 
-// appendScript checks or mints the cursor, adds the entry, and trims to
-// the cap, recording the newest trimmed cursor as the floor.
-var appendScript = redis.NewScript(`
-local top = tonumber(redis.call('GET', KEYS[2]) or '0')
-local n
-if ARGV[1] == '' then
-  n = top + 1
-else
-  n = tonumber(ARGV[1])
-  if n <= top then
-    return redis.error_reply('eventkit: cursor ' .. ARGV[1] .. ' is not after ' .. string.format('%.0f', top))
+// luaHelpers compare bytes, since Lua's < follows the server's locale,
+// and split members.
+const luaHelpers = `
+local function lt(a, b)
+  local n = math.min(#a, #b)
+  for i = 1, n do
+    local x, y = string.byte(a, i), string.byte(b, i)
+    if x ~= y then return x < y end
+  end
+  return #a < #b
+end
+local function cursorOf(m)
+  return string.sub(m, 1, string.find(m, '\0', 1, true) - 1)
+end
+local function idOf(m)
+  local i = string.find(m, '\0', 1, true)
+  local j = string.find(m, '\0', i + 1, true)
+  return string.sub(m, j + 1)
+end
+local function raiseFloor(meta, c)
+  local f = redis.call('HGET', meta, 'floor')
+  if not f or lt(f, c) then
+    redis.call('HSET', meta, 'floor', c)
   end
 end
-local c = string.format('%.0f', n)
-redis.call('SET', KEYS[2], c)
-redis.call('XADD', KEYS[1], c .. '-1', 'v', ARGV[2])
-local max = tonumber(ARGV[3])
+local function drop(keys, members)
+  for _, m in ipairs(members) do
+    local id = idOf(m)
+    redis.call('ZREM', keys[1], m)
+    redis.call('HDEL', keys[2], id)
+    redis.call('HDEL', keys[3], id)
+  end
+end
+`
+
+const (
+	errOutOfOrder = "EVENTKIT_CURSOR_OUT_OF_ORDER"
+	errTaken      = "EVENTKIT_CURSOR_TAKEN"
+)
+
+// appendScript: KEYS set, ids, vals, meta. ARGV id, cursor, value, max,
+// inOrder, unique, channel. Returns {duplicate, cursor}.
+var appendScript = redis.NewScript(luaHelpers + `
+local held = redis.call('HGET', KEYS[2], ARGV[1])
+if held then
+  return {1, cursorOf(held)}
+end
+local cursor = ARGV[2]
+local mint
+if cursor == '' then
+  mint = tonumber(redis.call('HGET', KEYS[4], 'mint') or '0') + 1
+  cursor = string.format('%020d', mint)
+end
+local top = redis.call('HGET', KEYS[4], 'top')
+if ARGV[5] == '1' and top and lt(cursor, top) then
+  return redis.error_reply('` + errOutOfOrder + `')
+end
+if ARGV[6] == '1' then
+  local hit = redis.call('ZRANGEBYLEX', KEYS[1], '[' .. cursor .. '\0', '(' .. cursor .. '\1', 'LIMIT', 0, 1)
+  if #hit > 0 then
+    return redis.error_reply('` + errTaken + `')
+  end
+end
+local version = redis.call('HINCRBY', KEYS[4], 'version', 1)
+local member = cursor .. '\0' .. string.format('%020d', version) .. '\0' .. ARGV[1]
+redis.call('ZADD', KEYS[1], 0, member)
+redis.call('HSET', KEYS[2], ARGV[1], member)
+redis.call('HSET', KEYS[3], ARGV[1], ARGV[3])
+if mint then
+  redis.call('HSET', KEYS[4], 'mint', mint)
+end
+if not top or lt(top, cursor) then
+  redis.call('HSET', KEYS[4], 'top', cursor)
+end
+local max = tonumber(ARGV[4])
 if max > 0 then
-  local len = redis.call('XLEN', KEYS[1])
-  if len > max then
-    local gone = redis.call('XRANGE', KEYS[1], '-', '+', 'COUNT', len - max)
-    redis.call('SET', KEYS[3], string.match(gone[#gone][1], '^(%d+)'))
-    redis.call('XTRIM', KEYS[1], 'MAXLEN', max)
+  local over = redis.call('ZCARD', KEYS[1]) - max
+  if over > 0 then
+    local gone = redis.call('ZRANGE', KEYS[1], 0, over - 1)
+    drop(KEYS, gone)
+    raiseFloor(KEYS[4], cursorOf(gone[#gone]))
   end
 end
-return c
+redis.call('PUBLISH', ARGV[7], version)
+return {0, cursor}
 `)
 
-// truncateScript removes entries through a cursor and records the newest
-// removed cursor as the floor. An empty cursor deletes the stream and
-// its floor, and keeps its top.
-var truncateScript = redis.NewScript(`
-if ARGV[1] == '' then
-  local len = redis.call('XLEN', KEYS[1])
-  redis.call('DEL', KEYS[1], KEYS[2])
-  return len
+// readScript: KEYS set, vals, meta. ARGV from, limit. Returns {version,
+// floor or empty, members, values}. It reads in batches until the page is
+// full and the last cursor's entries are all in.
+var readScript = redis.NewScript(luaHelpers + `
+local meta = redis.call('HMGET', KEYS[3], 'version', 'floor')
+local from = ARGV[1]
+local limit = tonumber(ARGV[2])
+local min = '-'
+if from ~= '' then
+  min = '[' .. from
 end
-local last = redis.call('XREVRANGE', KEYS[1], ARGV[1] .. '-1', '-', 'COUNT', 1)
-if #last == 0 then
+local out, ids = {}, {}
+local counted, last, offset, batch = 0, nil, 0, limit + 16
+while true do
+  local ms = redis.call('ZRANGEBYLEX', KEYS[1], min, '+', 'LIMIT', offset, batch)
+  local full = false
+  for _, m in ipairs(ms) do
+    local c = cursorOf(m)
+    if counted >= limit and c ~= last then
+      full = true
+      break
+    end
+    out[#out + 1] = m
+    ids[#ids + 1] = idOf(m)
+    last = c
+    if from == '' or c ~= from then
+      counted = counted + 1
+    end
+  end
+  if full or #ms < batch then
+    break
+  end
+  offset = offset + #ms
+end
+local vals = {}
+for i, id in ipairs(ids) do
+  vals[i] = redis.call('HGET', KEYS[2], id)
+end
+return {meta[1] or '0', meta[2] or '', out, vals}
+`)
+
+// tailScript: KEYS set, vals. ARGV n. Returns {members, values}, newest
+// first.
+var tailScript = redis.NewScript(luaHelpers + `
+local ms = redis.call('ZREVRANGEBYLEX', KEYS[1], '+', '-', 'LIMIT', 0, tonumber(ARGV[1]))
+local vals = {}
+for i, m in ipairs(ms) do
+  vals[i] = redis.call('HGET', KEYS[2], idOf(m))
+end
+return {ms, vals}
+`)
+
+// truncateScript: KEYS set, ids, vals, meta. ARGV through. Removes
+// members with a cursor <= through, or all of them when through is empty,
+// and raises the floor. A whole-stream truncate raises it to the top.
+var truncateScript = redis.NewScript(luaHelpers + `
+local gone
+if ARGV[1] == '' then
+  gone = redis.call('ZRANGE', KEYS[1], 0, -1)
+else
+  gone = redis.call('ZRANGEBYLEX', KEYS[1], '-', '(' .. ARGV[1] .. '\1')
+end
+if #gone == 0 then
   return 0
 end
-redis.call('SET', KEYS[2], string.match(last[1][1], '^(%d+)'))
-return redis.call('XTRIM', KEYS[1], 'MINID', string.format('%.0f', tonumber(ARGV[1]) + 1))
+drop(KEYS, gone)
+if ARGV[1] == '' then
+  raiseFloor(KEYS[4], redis.call('HGET', KEYS[4], 'top'))
+else
+  raiseFloor(KEYS[4], cursorOf(gone[#gone]))
+end
+return #gone
 `)
 
 // Append implements eventkit.Log.
 func (l *Log[T]) Append(ctx context.Context, req eventkit.AppendRequest[T]) (eventkit.AppendResponse, error) {
-	if _, err := eventkit.ParseCursor(req.Cursor); err != nil {
+	if err := eventkit.CheckAppend(req); err != nil {
 		return eventkit.AppendResponse{}, err
 	}
 	body, err := l.codec.Encode(req.Value)
 	if err != nil {
 		return eventkit.AppendResponse{}, fmt.Errorf("ekredis: encode: %w", err)
 	}
-	log, top, floor := l.keys(req.Stream)
-	c, err := appendScript.Run(ctx, l.opts.Client, []string{log, top, floor}, req.Cursor, body, l.max).Text()
-	if err != nil {
+	id := req.ID
+	if id == "" {
+		id = eventkit.NewID()
+	}
+	k := l.keys(req.Stream)
+	res, err := appendScript.Run(ctx, l.opts.Client, []string{k.set, k.ids, k.vals, k.meta},
+		id, req.Cursor, body, l.max, flag(l.rules.InOrder), flag(l.rules.Unique), k.wake).Slice()
+	switch {
+	case err != nil && strings.Contains(err.Error(), errOutOfOrder):
+		return eventkit.AppendResponse{}, eventkit.ErrCursorOutOfOrder
+	case err != nil && strings.Contains(err.Error(), errTaken):
+		return eventkit.AppendResponse{}, eventkit.ErrCursorTaken
+	case err != nil:
 		return eventkit.AppendResponse{}, err
 	}
-	return eventkit.AppendResponse{Cursor: c}, nil
+	dup, _ := res[0].(int64)
+	cursor, _ := res[1].(string)
+	return eventkit.AppendResponse{ID: id, Cursor: cursor, Duplicate: dup == 1}, nil
 }
 
 // Read implements eventkit.Log.
 func (l *Log[T]) Read(ctx context.Context, req eventkit.ReadRequest) (eventkit.ReadResponse[T], error) {
-	after, err := eventkit.ParseCursor(req.After)
+	if err := eventkit.CheckCursor(req.From); err != nil {
+		return eventkit.ReadResponse[T]{}, err
+	}
+	k := l.keys(req.Stream)
+	res, err := readScript.Run(ctx, l.opts.Client, []string{k.set, k.vals, k.meta}, req.From, max(req.Limit, 1)).Slice()
 	if err != nil {
 		return eventkit.ReadResponse[T]{}, err
 	}
-	limit := int64(req.Limit)
-	if limit <= 0 {
-		limit = 1
+	var out eventkit.ReadResponse[T]
+	version, _ := res[0].(string)
+	if out.Version, err = strconv.ParseInt(version, 10, 64); err != nil {
+		return eventkit.ReadResponse[T]{}, fmt.Errorf("ekredis: version %q: %w", version, err)
 	}
-	start := "-"
-	if req.After != "" {
-		start = eventkit.FormatCursor(after+1) + "-0"
+	if floor, _ := res[1].(string); req.From != "" && floor != "" && req.From <= floor {
+		out.Truncated = true
 	}
-	log, _, floorKey := l.keys(req.Stream)
-	var floorCmd *redis.StringCmd
-	var rangeCmd, lastCmd *redis.XMessageSliceCmd
-	_, err = l.opts.Client.TxPipelined(ctx, func(p redis.Pipeliner) error {
-		floorCmd = p.Get(ctx, floorKey)
-		rangeCmd = p.XRangeN(ctx, log, start, "+", limit)
-		lastCmd = p.XRevRangeN(ctx, log, "+", "-", 1)
-		return nil
-	})
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return eventkit.ReadResponse[T]{}, err
-	}
-	out := eventkit.ReadResponse[T]{Next: req.After}
-	if out.Entries, err = l.decode(rangeCmd.Val()); err != nil {
-		return eventkit.ReadResponse[T]{}, err
-	}
-	if n := len(out.Entries); n > 0 {
-		out.Next = out.Entries[n-1].Cursor
-	} else if last := lastCmd.Val(); len(last) > 0 {
-		out.Next = cursorOf(last[0].ID)
-	}
-	if req.After != "" {
-		if f, err := floorCmd.Int64(); err == nil && after <= f {
-			out.Truncated = true
-		}
-	}
-	return out, nil
+	members, _ := res[2].([]any)
+	vals, _ := res[3].([]any)
+	out.Entries, err = l.decode(members, vals)
+	return out, err
 }
 
 // Tail implements eventkit.Log.
@@ -178,112 +304,115 @@ func (l *Log[T]) Tail(ctx context.Context, req eventkit.TailRequest) (eventkit.T
 	if req.N <= 0 {
 		return eventkit.TailResponse[T]{}, nil
 	}
-	log, _, _ := l.keys(req.Stream)
-	msgs, err := l.opts.Client.XRevRangeN(ctx, log, "+", "-", int64(req.N)).Result()
+	k := l.keys(req.Stream)
+	res, err := tailScript.Run(ctx, l.opts.Client, []string{k.set, k.vals}, req.N).Slice()
 	if err != nil {
 		return eventkit.TailResponse[T]{}, err
 	}
-	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
-		msgs[i], msgs[j] = msgs[j], msgs[i]
+	members, _ := res[0].([]any)
+	vals, _ := res[1].([]any)
+	entries, err := l.decode(members, vals)
+	for i, j := 0, len(entries)-1; i < j; i, j = i+1, j-1 {
+		entries[i], entries[j] = entries[j], entries[i]
 	}
-	entries, err := l.decode(msgs)
 	return eventkit.TailResponse[T]{Entries: entries}, err
 }
 
 // Latest implements eventkit.Log.
 func (l *Log[T]) Latest(ctx context.Context, req eventkit.LatestRequest) (eventkit.LatestResponse, error) {
-	log, _, _ := l.keys(req.Stream)
-	msgs, err := l.opts.Client.XRevRangeN(ctx, log, "+", "-", 1).Result()
-	if err != nil || len(msgs) == 0 {
+	ms, err := l.opts.Client.ZRevRangeByLex(ctx, l.keys(req.Stream).set, &redis.ZRangeBy{Max: "+", Min: "-", Count: 1}).Result()
+	if err != nil || len(ms) == 0 {
 		return eventkit.LatestResponse{}, err
 	}
-	return eventkit.LatestResponse{Cursor: cursorOf(msgs[0].ID)}, nil
+	cursor, _, _ := splitMember(ms[0])
+	return eventkit.LatestResponse{Cursor: cursor}, nil
 }
 
 // Truncate implements eventkit.Log.
 func (l *Log[T]) Truncate(ctx context.Context, req eventkit.TruncateRequest) (eventkit.TruncateResponse, error) {
-	if _, err := eventkit.ParseCursor(req.Through); err != nil {
+	if err := eventkit.CheckCursor(req.Through); err != nil {
 		return eventkit.TruncateResponse{}, err
 	}
-	log, _, floor := l.keys(req.Stream)
-	n, err := truncateScript.Run(ctx, l.opts.Client, []string{log, floor}, req.Through).Int()
+	k := l.keys(req.Stream)
+	n, err := truncateScript.Run(ctx, l.opts.Client, []string{k.set, k.ids, k.vals, k.meta}, req.Through).Int()
 	if err != nil {
 		return eventkit.TruncateResponse{}, err
 	}
 	return eventkit.TruncateResponse{Removed: n}, nil
 }
 
-// Wait implements eventkit.Log. It blocks in XREAD steps of WaitStep.
+// Wait implements eventkit.Log. It subscribes to the stream's channel
+// before it checks the Version, so an Append between the two still wakes
+// it.
 func (l *Log[T]) Wait(ctx context.Context, req eventkit.WaitRequest) (eventkit.WaitResponse, error) {
-	if _, err := eventkit.ParseCursor(req.After); err != nil {
+	k := l.keys(req.Stream)
+	sub := l.opts.Client.Subscribe(ctx, k.wake)
+	defer sub.Close()
+	if _, err := sub.Receive(ctx); err != nil {
+		if ctx.Err() != nil {
+			return eventkit.WaitResponse{}, ctx.Err()
+		}
 		return eventkit.WaitResponse{}, err
 	}
-	log, _, _ := l.keys(req.Stream)
-	from := "0-0"
-	if req.After != "" {
-		from = req.After + "-1"
-	}
+	wake := sub.Channel()
+	tick := time.NewTicker(l.step)
+	defer tick.Stop()
 	for {
-		if err := ctx.Err(); err != nil {
-			return eventkit.WaitResponse{}, err
-		}
-		step := l.step
-		if dl, ok := ctx.Deadline(); ok {
-			step = min(step, time.Until(dl))
-			if step < time.Millisecond {
-				step = time.Millisecond
-			}
-		}
-		res, err := l.opts.Client.XRead(ctx, &redis.XReadArgs{Streams: []string{log, from}, Count: 1, Block: step}).Result()
+		v, err := l.opts.Client.HGet(ctx, k.meta, "version").Int64()
 		switch {
 		case errors.Is(err, redis.Nil):
-			continue
+			v = 0
 		case err != nil:
 			if ctx.Err() != nil {
 				return eventkit.WaitResponse{}, ctx.Err()
 			}
 			return eventkit.WaitResponse{}, err
-		case len(res) > 0 && len(res[0].Messages) > 0:
-			latest, err := l.Latest(ctx, eventkit.LatestRequest{Stream: req.Stream})
-			if err != nil {
-				return eventkit.WaitResponse{}, err
-			}
-			if latest.Cursor == "" {
-				// Truncated between XREAD and Latest. Keep waiting.
-				continue
-			}
-			return eventkit.WaitResponse{Latest: latest.Cursor}, nil
+		}
+		if v > req.After {
+			return eventkit.WaitResponse{Version: v}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return eventkit.WaitResponse{}, ctx.Err()
+		case <-wake:
+		case <-tick.C:
 		}
 	}
 }
 
-// ProvidesCursor implements eventkit.CursorProvidingStore. The Log mints
-// for every stream.
-func (l *Log[T]) ProvidesCursor(string) bool { return true }
-
-func (l *Log[T]) decode(msgs []redis.XMessage) ([]eventkit.Entry[T], error) {
-	if len(msgs) == 0 {
+func (l *Log[T]) decode(members, vals []any) ([]eventkit.Entry[T], error) {
+	if len(members) == 0 {
 		return nil, nil
 	}
-	out := make([]eventkit.Entry[T], 0, len(msgs))
-	for _, m := range msgs {
-		raw, _ := m.Values["v"].(string)
+	out := make([]eventkit.Entry[T], 0, len(members))
+	for i, m := range members {
+		ms, _ := m.(string)
+		cursor, _, id := splitMember(ms)
+		var raw string
+		if i < len(vals) {
+			raw, _ = vals[i].(string)
+		}
 		v, err := l.codec.Decode([]byte(raw))
 		if err != nil {
-			return nil, fmt.Errorf("ekredis: decode entry %s: %w", m.ID, err)
+			return nil, fmt.Errorf("ekredis: decode entry %q: %w", id, err)
 		}
-		out = append(out, eventkit.Entry[T]{Cursor: cursorOf(m.ID), Value: v})
+		out = append(out, eventkit.Entry[T]{ID: id, Cursor: cursor, Value: v})
 	}
 	return out, nil
 }
 
-// cursorOf turns entry ID "C-1" into cursor "C".
-func cursorOf(id string) string {
-	c, _, _ := strings.Cut(id, "-")
-	return c
+// splitMember splits a sorted-set member into cursor, seq and ID.
+func splitMember(m string) (cursor, seq, id string) {
+	cursor, rest, _ := strings.Cut(m, "\x00")
+	seq, id, _ = strings.Cut(rest, "\x00")
+	return cursor, seq, id
 }
 
-var (
-	_ eventkit.Log[int]             = (*Log[int])(nil)
-	_ eventkit.CursorProvidingStore = (*Log[int])(nil)
-)
+func flag(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+var _ eventkit.Log[int] = (*Log[int])(nil)
