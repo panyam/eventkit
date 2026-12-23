@@ -1,4 +1,4 @@
-.PHONY: test test-race lint tidy testpg docsite-build docsite-serve docsite-exercise docsite-check hooks prepush ci ci-test
+.PHONY: test test-race lint tidy testpg docsite-build docsite-serve docsite-exercise docsite-check hooks prepush ci ci-test ci-docsite
 
 # Every module: the core, then redis and gorm. Redis tests use miniredis, and gorm tests use
 # SQLite, so nothing here needs Docker.
@@ -48,5 +48,5 @@ prepush: test
 # CI lives in scripts/ci.sh. Each GitHub job runs one make ci-<group>.
 ci:
 	scripts/ci.sh all
-ci-test:
+ci-test ci-docsite:
 	scripts/ci.sh $(@:ci-%=%)
