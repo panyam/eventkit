@@ -17,7 +17,7 @@ The core module has no dependencies. Drivers live in the satellite modules.
 
 ## Log
 
-```go
+```go sketch
 log := eventkit.NewMemoryLog[Event](eventkit.MemoryOptions{MaxPerStream: 1000})
 
 resp, _ := log.Append(ctx, eventkit.AppendRequest[Event]{Stream: "chat", Value: ev}) // mints resp.Cursor
@@ -42,7 +42,7 @@ when `AppendRequest.Cursor` is empty, or stores the caller's.
 
 ## Bus
 
-```go
+```go sketch
 bus, _ := ekredis.NewBus(ekredis.Options{Client: rdb}, ekredis.BusOptions[Event]{},
 	func(ctx context.Context, topic string, ev Event) error { return deliverLocally(ev) })
 bus.Subscribe(ctx, "chat")
@@ -64,7 +64,7 @@ writer. `Int64IncrCursors` runs on a shared counter such as a Redis `INCR`. A st
 `conformance.RunLog` and `conformance.RunBus` define the contract. Every backend runs them, and a
 new backend should too:
 
-```go
+```go sketch
 func TestMyLog(t *testing.T) {
 	conformance.RunLog(t, func(t *testing.T) eventkit.Log[string] { return newMyLog(t) },
 		conformance.LogOptions{MaxPerStream: 50})

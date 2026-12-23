@@ -47,8 +47,21 @@ SQLite has nothing like it. Poll until a caller needs lower latency.
   touching a Lua script or a SQL query. miniredis and SQLite accept things the real servers reject.
 - `conformance` uses the standard library only, so the core module has no test dependencies.
 
+## Docs site
+
+The generator is a copy of chakra's `docs/site`, not a dependency, since the sites will diverge.
+The site publishes on each release, so it matches the version `go get` installs. A doc fix merged
+between releases shows after the next tag, or after a manual run of `pages.yml`.
+
+The `github-pages` environment accepts `v*` tags as well as `main`. Without the tag rule, a
+release run fails at deploy.
+
+The root README's Go blocks use the `sketch` fence, so the exercise skips them. Complete programs
+live on the Get started page.
+
 ## CI gaps
 
-- CI runs `make ci-test`, which skips Postgres and real Redis.
+- CI runs `make ci-test` and `make ci-docsite`. Neither one runs Postgres or real Redis.
 - The vulncheck workflow scans the root module. The satellites hold the drivers.
   The scan may not reach them.
+- The pages workflow runs only on a release, so a PR can't show that the deploy works.

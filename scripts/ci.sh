@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # All of CI, in one place, so GitHub's runs and local runs run the same commands
-# (panyam/ci-actions local-ci). The job in .github/workflows/test.yml sets up Go and runs
-# `make ci-test`. `make ci` runs every group.
+# (panyam/ci-actions local-ci). Each job in .github/workflows/test.yml sets up Go and runs one
+# `make ci-<group>`, named after the job. `make ci` runs every group.
 #
-#   scripts/ci.sh test    the workflows check, make lint and make test-race
-#   scripts/ci.sh all     every group
+#   scripts/ci.sh test      the workflows check, make lint and make test-race
+#   scripts/ci.sh docsite   make docsite-exercise and make docsite-check
+#   scripts/ci.sh all       every group
 #
 # Each step's output goes to a log folder, and a failing step prints its tail. The run ends with a
 # `local-ci-summary:` line, also written to $GITHUB_STEP_SUMMARY on GitHub.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-groups_all=(test)
+groups_all=(test docsite)
 group=${1:-all}
 case " all ${groups_all[*]} " in *" $group "*) ;; *) echo "usage: $0 [all|${groups_all[*]// /|}]" >&2; exit 2 ;; esac
 
@@ -37,6 +38,10 @@ run_group() {
       step workflows scripts/local-ci check-workflows
       step lint make lint
       step test-race make test-race
+      ;;
+    docsite)
+      step docsite-exercise make docsite-exercise
+      step docsite-check make docsite-check
       ;;
   esac
 }

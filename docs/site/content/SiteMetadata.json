@@ -1,0 +1,7 @@
+{
+  "siteName": "eventkit",
+  "siteDescription": "Cursored event logs and a pub/sub Bus for Go, on memory, Redis or a SQL database.",
+  "repository": "https://github.com/panyam/eventkit",
+  "issues": "https://github.com/panyam/eventkit/issues",
+  "license": "Apache-2.0"
+}

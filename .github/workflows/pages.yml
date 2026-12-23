@@ -1,0 +1,43 @@
+# local-ci: github-only. Pages deploys need GitHub's OIDC token and the github-pages environment.
+# Publishes the docs site (docs/site) on each published release, so the site matches the version
+# `go get` installs. Run it by hand to publish between releases. Prereleases skip it.
+name: pages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: docs/site/go.mod
+          cache-dependency-path: docs/site/go.sum
+      - run: make docsite-build
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/site/dist/docs
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
