@@ -4,9 +4,9 @@
 package ekredis
 
 import (
-	"encoding/json"
-
 	"github.com/redis/go-redis/v9"
+
+	"github.com/panyam/eventkit"
 )
 
 // DefaultPrefix namespaces keys and channels when Options.Prefix is empty.
@@ -36,22 +36,9 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// Codec turns a value into bytes and back. Decode(Encode(v)) must give
-// back a value equal to v.
-type Codec[T any] interface {
-	Encode(T) ([]byte, error)
-	Decode([]byte) (T, error)
-}
+// Codec is eventkit.Codec, kept here so callers of this package need one
+// import.
+type Codec[T any] = eventkit.Codec[T]
 
-// JSONCodec is the default Codec, using encoding/json.
-type JSONCodec[T any] struct{}
-
-// Encode marshals v to JSON.
-func (JSONCodec[T]) Encode(v T) ([]byte, error) { return json.Marshal(v) }
-
-// Decode unmarshals JSON into a T. It returns T's zero value on error.
-func (JSONCodec[T]) Decode(b []byte) (T, error) {
-	var v T
-	err := json.Unmarshal(b, &v)
-	return v, err
-}
+// JSONCodec is eventkit.JSONCodec.
+type JSONCodec[T any] = eventkit.JSONCodec[T]
