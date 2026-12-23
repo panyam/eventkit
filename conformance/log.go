@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,91 +21,99 @@ type LogOptions struct {
 	// MaxPerStream is the cap the Log was built with, or 0 when it
 	// doesn't evict by count. The eviction subtest skips at 0.
 	MaxPerStream int
-
-	// AnyOrderCursors is set when the backend accepts caller cursors in
-	// any order. Backends that need increasing caller cursors leave it
-	// unset, and the concurrent subtest mints instead.
-	AnyOrderCursors bool
 }
 
-// RunLog runs the Log suite. newLog returns an empty Log for each
-// subtest.
-func RunLog(t *testing.T, newLog func(t *testing.T) eventkit.Log[string], opts LogOptions) {
-	t.Helper()
+// NewLogFunc returns an empty Log that enforces rules.
+type NewLogFunc func(t *testing.T, rules eventkit.Rules) eventkit.Log[string]
 
-	appendN := func(t *testing.T, l eventkit.Log[string], stream string, n int) {
-		t.Helper()
-		for i := 1; i <= n; i++ {
-			c := strconv.Itoa(i)
-			if _, err := l.Append(t.Context(), eventkit.AppendRequest[string]{Stream: stream, Cursor: c, Value: "e" + c}); err != nil {
-				t.Fatalf("Append %d: %v", i, err)
-			}
-		}
-	}
+// RunLog runs the Log suite. newLog is called once or more per subtest,
+// with the rules that subtest needs.
+func RunLog(t *testing.T, newLog NewLogFunc, opts LogOptions) {
+	t.Helper()
+	plain := func(t *testing.T) eventkit.Log[string] { return newLog(t, eventkit.Rules{}) }
 
 	t.Run("ReadOnEmptyStreamReturnsNothing", func(t *testing.T) {
-		l := newLog(t)
-		resp := mustRead(t, l, "s", "", 10)
+		resp := mustRead(t, plain(t), "s", "", 10)
 		eq(t, len(resp.Entries), 0, "entries")
-		eq(t, resp.Next, "", "Next")
+		eq(t, resp.Version, int64(0), "Version")
 		eq(t, resp.Truncated, false, "Truncated")
 	})
 
-	t.Run("EmptyCursorReadsFromStart", func(t *testing.T) {
-		l := newLog(t)
-		appendN(t, l, "s", 1)
-		resp := mustRead(t, l, "s", "", 10)
-		eq(t, len(resp.Entries), 1, "entries")
-		eq(t, resp.Entries[0].Value, "e1", "value")
-		eq(t, resp.Entries[0].Cursor, "1", "cursor")
-		eq(t, resp.Next, "1", "Next")
-	})
-
-	t.Run("ReadIsStrictlyAfterCursor", func(t *testing.T) {
-		l := newLog(t)
-		appendN(t, l, "s", 5)
-		resp := mustRead(t, l, "s", "2", 10)
-		eq(t, values(resp.Entries), "e3,e4,e5", "values")
-		eq(t, resp.Next, "5", "Next")
-		eq(t, resp.Truncated, false, "Truncated")
-	})
-
-	t.Run("ReadComparesCursorsNumerically", func(t *testing.T) {
-		l := newLog(t)
-		for _, c := range []string{"9", "10", "100"} {
-			if _, err := l.Append(t.Context(), eventkit.AppendRequest[string]{Stream: "s", Cursor: c, Value: "e" + c}); err != nil {
-				t.Fatal(err)
-			}
+	t.Run("MintsIDAndCursorWhenEmpty", func(t *testing.T) {
+		l := plain(t)
+		a := mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Value: "v1"})
+		b := mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Value: "v2"})
+		if a.ID == "" || a.Cursor == "" || a.ID == b.ID {
+			t.Fatalf("minted %+v then %+v", a, b)
 		}
-		eq(t, values(mustRead(t, l, "s", "9", 10).Entries), "e10,e100", "values after 9")
+		if b.Cursor <= a.Cursor {
+			t.Fatalf("minted cursor %q after %q", b.Cursor, a.Cursor)
+		}
+		eq(t, ids(mustRead(t, l, "s", "", 10).Entries), a.ID+","+b.ID, "ids")
+	})
+
+	t.Run("ReadFromIsInclusive", func(t *testing.T) {
+		l := plain(t)
+		appendN(t, l, "s", 5)
+		resp := mustRead(t, l, "s", c(3), 10)
+		eq(t, values(resp.Entries), "e3,e4,e5", "values")
+		eq(t, resp.Version, int64(5), "Version")
+		eq(t, resp.Truncated, false, "Truncated")
+	})
+
+	t.Run("CursorsCompareAsBytes", func(t *testing.T) {
+		l := plain(t)
+		for _, cur := range []string{"b", "a", "ba", c(10), c(9)} {
+			mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: cur, Value: cur})
+		}
+		eq(t, values(mustRead(t, l, "s", "", 10).Entries), c(9)+","+c(10)+",a,b,ba", "order")
+	})
+
+	t.Run("TiesKeepAppendOrder", func(t *testing.T) {
+		l := plain(t)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", ID: "z", Cursor: c(1), Value: "first"})
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", ID: "a", Cursor: c(1), Value: "second"})
+		eq(t, values(mustRead(t, l, "s", c(1), 10).Entries), "first,second", "values at the tie")
+	})
+
+	t.Run("ReadNeverSplitsACursor", func(t *testing.T) {
+		l := plain(t)
+		for i, cur := range []uint64{1, 1, 1, 2, 3} {
+			mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", ID: "id" + strconv.Itoa(i), Cursor: c(cur), Value: "e" + strconv.Itoa(i)})
+		}
+		eq(t, values(mustRead(t, l, "s", "", 1).Entries), "e0,e1,e2", "Limit 1 from the start")
+		eq(t, values(mustRead(t, l, "s", c(1), 1).Entries), "e0,e1,e2,e3", "entries at From don't count")
+		eq(t, values(mustRead(t, l, "s", c(2), 1).Entries), "e3,e4", "Limit 1 from 2")
+		eq(t, values(mustRead(t, l, "s", c(9), 10).Entries), "", "From past the top")
 	})
 
 	t.Run("ReadLimitClamps", func(t *testing.T) {
-		l := newLog(t)
+		l := plain(t)
 		appendN(t, l, "s", 5)
-		resp := mustRead(t, l, "s", "0", 2)
-		eq(t, values(resp.Entries), "e1,e2", "values")
-		eq(t, resp.Next, "2", "Next")
-		eq(t, len(mustRead(t, l, "s", "", 0).Entries), 1, "Limit 0 reads one")
+		eq(t, values(mustRead(t, l, "s", "", 2).Entries), "e1,e2", "Limit 2")
+		eq(t, values(mustRead(t, l, "s", "", 0).Entries), "e1", "Limit 0 reads one")
 	})
 
-	t.Run("ReadPastLatestReturnsLatestAsNext", func(t *testing.T) {
-		l := newLog(t)
-		appendN(t, l, "s", 1)
-		resp := mustRead(t, l, "s", "99", 10)
-		eq(t, len(resp.Entries), 0, "entries")
-		eq(t, resp.Next, "1", "Next")
+	t.Run("DuplicateIDReturnsTheStoredEntry", func(t *testing.T) {
+		l := plain(t)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", ID: "x", Cursor: c(1), Value: "v1"})
+		resp := mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", ID: "x", Cursor: c(2), Value: "v2"})
+		eq(t, resp, eventkit.AppendResponse{ID: "x", Cursor: c(1), Duplicate: true}, "duplicate Append")
+		read := mustRead(t, l, "s", "", 10)
+		eq(t, values(read.Entries), "v1", "values")
+		eq(t, read.Version, int64(1), "a duplicate doesn't raise Version")
 	})
 
-	t.Run("LatestReportsNewest", func(t *testing.T) {
-		l := newLog(t)
+	t.Run("LatestReportsHighestCursor", func(t *testing.T) {
+		l := plain(t)
 		eq(t, mustLatest(t, l, "s"), "", "Latest on empty stream")
-		appendN(t, l, "s", 3)
-		eq(t, mustLatest(t, l, "s"), "3", "Latest")
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(2), Value: "e2"})
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(1), Value: "e1"})
+		eq(t, mustLatest(t, l, "s"), c(2), "Latest")
 	})
 
-	t.Run("TailReturnsNewestOldestFirst", func(t *testing.T) {
-		l := newLog(t)
+	t.Run("TailReturnsNewestInCursorOrder", func(t *testing.T) {
+		l := plain(t)
 		appendN(t, l, "s", 5)
 		eq(t, values(mustTail(t, l, "s", 3)), "e3,e4,e5", "Tail 3")
 		eq(t, values(mustTail(t, l, "s", 10)), "e1,e2,e3,e4,e5", "Tail past size")
@@ -113,91 +123,126 @@ func RunLog(t *testing.T, newLog func(t *testing.T) eventkit.Log[string], opts L
 	})
 
 	t.Run("StreamsAreIsolated", func(t *testing.T) {
-		l := newLog(t)
-		appendN(t, l, "a", 1)
-		if _, err := l.Append(t.Context(), eventkit.AppendRequest[string]{Stream: "b", Cursor: "1", Value: "b1"}); err != nil {
-			t.Fatal(err)
-		}
-		eq(t, mustLatest(t, l, "a"), "1", "Latest a")
+		l := plain(t)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "a", ID: "x", Cursor: c(1), Value: "a1"})
+		resp := mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "b", ID: "x", Cursor: c(1), Value: "b1"})
+		eq(t, resp.Duplicate, false, "same ID in another stream is new")
+		eq(t, values(mustRead(t, l, "a", "", 10).Entries), "a1", "Read a")
 		eq(t, values(mustTail(t, l, "b", 10)), "b1", "Tail b")
-		eq(t, values(mustRead(t, l, "a", "", 10).Entries), "e1", "Read a")
+		eq(t, mustRead(t, l, "a", "", 10).Version, int64(1), "Version a")
 	})
 
 	t.Run("TruncateThroughCursor", func(t *testing.T) {
-		l := newLog(t)
+		l := plain(t)
 		appendN(t, l, "s", 5)
-		resp, err := l.Truncate(t.Context(), eventkit.TruncateRequest{Stream: "s", Through: "3"})
+		resp, err := l.Truncate(t.Context(), eventkit.TruncateRequest{Stream: "s", Through: c(3)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		eq(t, resp.Removed, 3, "Removed")
 		eq(t, values(mustTail(t, l, "s", 10)), "e4,e5", "left")
-		eq(t, mustRead(t, l, "s", "1", 10).Truncated, true, "Read below the cut is Truncated")
-		eq(t, mustRead(t, l, "s", "4", 10).Truncated, false, "Read above the cut isn't Truncated")
+		eq(t, mustRead(t, l, "s", c(1), 10).Truncated, true, "Read from below the cut")
+		eq(t, mustRead(t, l, "s", c(3), 10).Truncated, true, "Read from the cut")
+		eq(t, mustRead(t, l, "s", c(4), 10).Truncated, false, "Read from above the cut")
 	})
 
-	t.Run("TruncateEmptyRemovesStream", func(t *testing.T) {
-		l := newLog(t)
-		appendN(t, l, "s", 3)
+	t.Run("WholeTruncateMarksTruncated", func(t *testing.T) {
+		l := plain(t)
+		appendN(t, l, "s", 5)
+		resp, err := l.Truncate(t.Context(), eventkit.TruncateRequest{Stream: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eq(t, resp.Removed, 5, "Removed")
+		eq(t, mustLatest(t, l, "s"), "", "Latest")
+		old := mustRead(t, l, "s", c(2), 10)
+		eq(t, len(old.Entries), 0, "entries from an old cursor")
+		eq(t, old.Truncated, true, "Read from an old cursor")
+		eq(t, mustRead(t, l, "s", "", 10).Truncated, false, "Read from the start")
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(6), Value: "e6"})
+		eq(t, mustRead(t, l, "s", "", 10).Version, int64(6), "Version survives Truncate")
+	})
+
+	t.Run("TruncatedIDCanComeBack", func(t *testing.T) {
+		l := plain(t)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", ID: "x", Cursor: c(1), Value: "v1"})
 		if _, err := l.Truncate(t.Context(), eventkit.TruncateRequest{Stream: "s"}); err != nil {
 			t.Fatal(err)
 		}
-		eq(t, mustLatest(t, l, "s"), "", "Latest")
-		eq(t, len(mustRead(t, l, "s", "", 10).Entries), 0, "entries")
+		resp := mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", ID: "x", Cursor: c(2), Value: "v2"})
+		eq(t, resp.Duplicate, false, "Duplicate")
+		eq(t, values(mustRead(t, l, "s", "", 10).Entries), "v2", "values")
 	})
 
 	t.Run("EvictionMarksTruncated", func(t *testing.T) {
 		if opts.MaxPerStream <= 0 {
 			t.Skip("backend doesn't evict by count")
 		}
-		l := newLog(t)
+		l := plain(t)
 		appendN(t, l, "s", opts.MaxPerStream+5)
-		eq(t, mustRead(t, l, "s", "1", 100).Truncated, true, "Read of an evicted cursor")
-		eq(t, mustLatest(t, l, "s"), strconv.Itoa(opts.MaxPerStream+5), "Latest")
+		eq(t, mustRead(t, l, "s", c(1), 100).Truncated, true, "Read from an evicted cursor")
+		eq(t, mustRead(t, l, "s", c(6), 100).Truncated, false, "Read from the oldest kept cursor")
+		eq(t, len(mustTail(t, l, "s", 1000)), opts.MaxPerStream, "entries kept")
+		eq(t, mustLatest(t, l, "s"), c(uint64(opts.MaxPerStream+5)), "Latest")
 	})
 
-	t.Run("MintedCursorsIncreaseAndStayUnique", func(t *testing.T) {
-		l := newLog(t)
-		prev := map[string]int64{}
-		for i := range 5 {
-			stream := "a"
-			if i%2 == 1 {
-				stream = "b"
-			}
-			resp, err := l.Append(t.Context(), eventkit.AppendRequest[string]{Stream: stream, Value: "v"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			n, err := eventkit.ParseCursor(resp.Cursor)
-			if err != nil || resp.Cursor == "" {
-				t.Fatalf("minted cursor %q: %v", resp.Cursor, err)
-			}
-			if n <= prev[stream] {
-				t.Fatalf("minted cursor %d in %s after %d", n, stream, prev[stream])
-			}
-			prev[stream] = n
+	t.Run("WaitReturnsAtOnceWhenBehind", func(t *testing.T) {
+		l := plain(t)
+		appendN(t, l, "s", 2)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		resp, err := l.Wait(ctx, eventkit.WaitRequest{Stream: "s", After: 1})
+		if err != nil {
+			t.Fatal(err)
 		}
-		got := mustRead(t, l, "a", "", 10).Entries
-		eq(t, len(got), 3, "entries in a")
+		eq(t, resp.Version, int64(2), "Version")
+	})
+
+	t.Run("WaitWakesOnALateAppend", func(t *testing.T) {
+		l := plain(t)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(5), Value: "e5"})
+		read := mustRead(t, l, "s", c(5), 10)
+		got := make(chan string, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		go func() {
+			resp, err := l.Wait(ctx, eventkit.WaitRequest{Stream: "s", After: read.Version})
+			if err != nil {
+				got <- "error: " + err.Error()
+				return
+			}
+			got <- strconv.FormatInt(resp.Version, 10)
+		}()
+		time.Sleep(50 * time.Millisecond)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(3), Value: "e3"})
+		eq(t, <-got, "2", "Wait result")
+		eq(t, values(mustRead(t, l, "s", c(2), 10).Entries), "e3,e5", "a reader resuming from further back")
+	})
+
+	t.Run("WaitEndsWithContext", func(t *testing.T) {
+		l := plain(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		_, err := l.Wait(ctx, eventkit.WaitRequest{Stream: "s"})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Wait error = %v, want DeadlineExceeded", err)
+		}
 	})
 
 	t.Run("ConcurrentAppendsAllLand", func(t *testing.T) {
-		l := newLog(t)
+		l := plain(t)
 		const n = 100
 		var wg sync.WaitGroup
 		errs := make(chan error, n)
-		for i := 1; i <= n; i++ {
+		for i := range n {
 			wg.Add(1)
-			go func(i int) {
+			go func() {
 				defer wg.Done()
 				req := eventkit.AppendRequest[string]{Stream: "s", Value: "e" + strconv.Itoa(i)}
-				if opts.AnyOrderCursors {
-					req.Cursor = strconv.Itoa(i)
-				}
 				if _, err := l.Append(context.Background(), req); err != nil {
 					errs <- err
 				}
-			}(i)
+			}()
 		}
 		wg.Wait()
 		close(errs)
@@ -211,60 +256,109 @@ func RunLog(t *testing.T, newLog func(t *testing.T) eventkit.Log[string], opts L
 		eq(t, len(mustTail(t, l, "s", n+10)), want, "entries")
 	})
 
-	t.Run("WaitReturnsAtOnceWhenBehind", func(t *testing.T) {
-		l := newLog(t)
+	t.Run("ConcurrentDuplicateIDStoresOnce", func(t *testing.T) {
+		l := plain(t)
+		const n = 20
+		var wg sync.WaitGroup
+		var fresh atomic.Int32
+		errs := make(chan error, n)
+		for i := range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				resp, err := l.Append(context.Background(), eventkit.AppendRequest[string]{Stream: "s", ID: "x", Cursor: c(uint64(i + 1)), Value: "v"})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !resp.Duplicate {
+					fresh.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		eq(t, fresh.Load(), int32(1), "Appends that weren't duplicates")
+		eq(t, len(mustTail(t, l, "s", n)), 1, "entries")
+	})
+
+	t.Run("RulesReportsOptions", func(t *testing.T) {
+		for _, r := range []eventkit.Rules{{}, {InOrder: true}, {Unique: true}, {InOrder: true, Unique: true}} {
+			eq(t, newLog(t, r).Rules(), r, "Rules")
+		}
+	})
+
+	t.Run("InOrderRejectsALowerCursor", func(t *testing.T) {
+		l := newLog(t, eventkit.Rules{InOrder: true})
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(2), Value: "e2"})
+		mustFail(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(1), Value: "e1"}, eventkit.ErrCursorOutOfOrder)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(2), Value: "tie"})
+		if _, err := l.Truncate(t.Context(), eventkit.TruncateRequest{Stream: "s"}); err != nil {
+			t.Fatal(err)
+		}
+		mustFail(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(1), Value: "e1"}, eventkit.ErrCursorOutOfOrder)
+		eq(t, mustRead(t, l, "s", "", 10).Version, int64(2), "rejected Appends don't raise Version")
+	})
+
+	t.Run("UniqueRejectsATakenCursor", func(t *testing.T) {
+		l := newLog(t, eventkit.Rules{Unique: true})
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(2), Value: "e2"})
+		mustFail(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(2), Value: "again"}, eventkit.ErrCursorTaken)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(1), Value: "e1"})
+		eq(t, values(mustRead(t, l, "s", "", 10).Entries), "e1,e2", "values")
+	})
+
+	t.Run("InOrderAndUniqueRejectAtOrBelowTheTop", func(t *testing.T) {
+		l := newLog(t, eventkit.Rules{InOrder: true, Unique: true})
 		appendN(t, l, "s", 2)
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-		defer cancel()
-		resp, err := l.Wait(ctx, eventkit.WaitRequest{Stream: "s", After: "1"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		eq(t, resp.Latest, "2", "Latest")
+		mustFail(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(2), Value: "x"}, eventkit.ErrCursorTaken)
+		mustFail(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(1), Value: "x"}, eventkit.ErrCursorOutOfOrder)
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: c(3), Value: "e3"})
 	})
 
-	t.Run("WaitWakesOnAppend", func(t *testing.T) {
-		l := newLog(t)
-		appendN(t, l, "s", 1)
-		got := make(chan string, 1)
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		go func() {
-			resp, err := l.Wait(ctx, eventkit.WaitRequest{Stream: "s", After: "1"})
-			if err != nil {
-				got <- "error: " + err.Error()
-				return
-			}
-			got <- resp.Latest
-		}()
-		time.Sleep(50 * time.Millisecond)
-		if _, err := l.Append(t.Context(), eventkit.AppendRequest[string]{Stream: "s", Cursor: "2", Value: "e2"}); err != nil {
-			t.Fatal(err)
-		}
-		eq(t, <-got, "2", "Wait result")
-	})
-
-	t.Run("WaitEndsWithContext", func(t *testing.T) {
-		l := newLog(t)
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		defer cancel()
-		_, err := l.Wait(ctx, eventkit.WaitRequest{Stream: "s"})
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Wait error = %v, want DeadlineExceeded", err)
-		}
-	})
-
-	t.Run("BadCursorIsRejected", func(t *testing.T) {
-		l := newLog(t)
-		if _, err := l.Read(t.Context(), eventkit.ReadRequest{Stream: "s", After: "x"}); err == nil {
-			t.Fatal("Read with cursor x succeeded")
+	t.Run("NULIsRejected", func(t *testing.T) {
+		l := plain(t)
+		mustFail(t, l, eventkit.AppendRequest[string]{Stream: "s", Cursor: "a\x00b", Value: "x"}, eventkit.ErrBadCursor)
+		mustFail(t, l, eventkit.AppendRequest[string]{Stream: "s", ID: "a\x00b", Value: "x"}, eventkit.ErrBadID)
+		if _, err := l.Read(t.Context(), eventkit.ReadRequest{Stream: "s", From: "\x00"}); !errors.Is(err, eventkit.ErrBadCursor) {
+			t.Fatalf("Read with a NUL cursor: %v", err)
 		}
 	})
 }
 
-func mustRead(t *testing.T, l eventkit.Log[string], stream, after string, limit int) eventkit.ReadResponse[string] {
+// c encodes n as a cursor.
+func c(n uint64) string { return eventkit.EncodeUint64(n) }
+
+// appendN appends entries 1..n to stream with cursors c(i) and values "ei".
+func appendN(t *testing.T, l eventkit.Log[string], stream string, n int) {
 	t.Helper()
-	resp, err := l.Read(t.Context(), eventkit.ReadRequest{Stream: stream, After: after, Limit: limit})
+	for i := 1; i <= n; i++ {
+		mustAppend(t, l, eventkit.AppendRequest[string]{Stream: stream, Cursor: c(uint64(i)), Value: "e" + strconv.Itoa(i)})
+	}
+}
+
+func mustAppend(t *testing.T, l eventkit.Log[string], req eventkit.AppendRequest[string]) eventkit.AppendResponse {
+	t.Helper()
+	resp, err := l.Append(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Append %+v: %v", req, err)
+	}
+	return resp
+}
+
+func mustFail(t *testing.T, l eventkit.Log[string], req eventkit.AppendRequest[string], want error) {
+	t.Helper()
+	if _, err := l.Append(t.Context(), req); !errors.Is(err, want) {
+		t.Fatalf("Append %+v error = %v, want %v", req, err, want)
+	}
+}
+
+func mustRead(t *testing.T, l eventkit.Log[string], stream, from string, limit int) eventkit.ReadResponse[string] {
+	t.Helper()
+	resp, err := l.Read(t.Context(), eventkit.ReadRequest{Stream: stream, From: from, Limit: limit})
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
@@ -290,14 +384,19 @@ func mustTail(t *testing.T, l eventkit.Log[string], stream string, n int) []even
 }
 
 func values(es []eventkit.Entry[string]) string {
-	out := ""
+	out := make([]string, len(es))
 	for i, e := range es {
-		if i > 0 {
-			out += ","
-		}
-		out += e.Value
+		out[i] = e.Value
 	}
-	return out
+	return strings.Join(out, ",")
+}
+
+func ids(es []eventkit.Entry[string]) string {
+	out := make([]string, len(es))
+	for i, e := range es {
+		out[i] = e.ID
+	}
+	return strings.Join(out, ",")
 }
 
 func eq[V comparable](t *testing.T, got, want V, what string) {
