@@ -2,10 +2,8 @@ module github.com/panyam/eventkit/gorm
 
 go 1.26.0
 
-replace github.com/panyam/eventkit => ../
-
 require (
-	github.com/panyam/eventkit v0.0.0-00010101000000-000000000000
+	github.com/panyam/eventkit v0.0.1
 	gorm.io/driver/postgres v1.6.3
 	gorm.io/driver/sqlite v1.6.0
 	gorm.io/gorm v1.31.2
