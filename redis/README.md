@@ -67,7 +67,7 @@ func Start(ctx context.Context, rdb *redis.Client, deliver func(Message)) (*ekre
 ## Keys and channels
 
 ```mermaid
-flowchart LR
+flowchart TB
   A[replica A] -- "Append: one Lua script" --> L[("chat:log:{room1}<br/>log-top, log-floor")]
   A -- "Publish rooms" --> C(("chat.rooms"))
   C -- "every other replica" --> B[replica B]

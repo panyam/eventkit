@@ -1,14 +1,18 @@
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph one["one process"]
+    direction LR
     ML[MemoryLog] --- MB[MemoryBus]
   end
   subgraph redis["replicas on Redis"]
+    direction LR
     RL[ekredis.Log] --- RB[ekredis.Bus]
   end
   subgraph sql["replicas on SQL"]
+    direction LR
     GL[ekgorm.Log] --- RB2[ekredis.Bus]
   end
+  one ~~~ redis ~~~ sql
 ```
 
 | Backend | Evicts by | `Wait` | Minted cursors increase |
