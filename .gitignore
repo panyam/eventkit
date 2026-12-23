@@ -2,3 +2,7 @@
 /eventkit
 *.test
 *.out
+
+# The docs site: its build output and the API wrappers it writes at startup.
+docs/site/dist/
+docs/site/content/api/

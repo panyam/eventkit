@@ -1,0 +1,30 @@
+{{ define "Content" }}
+<article class="content">
+    {{ if .FrontMatter.title }}
+    <header class="content-header">
+        <h1>{{ .FrontMatter.title }}</h1>
+        {{ if .FrontMatter.description }}
+        <p class="lead">{{ .FrontMatter.description }}</p>
+        {{ end }}
+        {{ if .FrontMatter.source }}
+        <p class="source-link">
+            Source: <a href="{{ (json "SiteMetadata.json" "repository") }}/blob/main/{{ .FrontMatter.source }}"><code>{{ .FrontMatter.source }}</code></a>
+        </p>
+        {{ end }}
+        {{ if .FrontMatter.pkg }}
+        <p class="source-link" data-go-package="{{ .FrontMatter.pkg }}">
+            {{ with apipage .FrontMatter.pkg }}
+            API reference: <a href="{{ . }}"><code>{{ $.FrontMatter.pkg }}</code></a> (also <a href="https://pkg.go.dev/{{ $.FrontMatter.pkg }}">on pkg.go.dev</a>)
+            {{ else }}
+            API reference: <a href="https://pkg.go.dev/{{ .FrontMatter.pkg }}"><code>{{ .FrontMatter.pkg }}</code> on pkg.go.dev</a>
+            {{ end }}
+        </p>
+        {{ end }}
+    </header>
+    {{ end }}
+
+    <div class="content-body">
+        {{ BytesToString .Content | HTML }}
+    </div>
+</article>
+{{ end }}

@@ -1,4 +1,4 @@
-.PHONY: test test-race lint tidy testpg hooks prepush ci ci-test
+.PHONY: test test-race lint tidy testpg docsite-build docsite-serve docsite-exercise hooks prepush ci ci-test
 
 # Every module: the core, then redis and gorm. Redis tests use miniredis, and gorm tests use
 # SQLite, so nothing here needs Docker.
@@ -19,6 +19,19 @@ tidy:
 # The gorm suite against a real Postgres in Docker, and the redis suite against a real Redis.
 testpg:
 	scripts/testpg.sh
+
+# The docs site in docs/site, its own module, so the library's go.mod doesn't require s3gen.
+# docs/site/README.md describes it.
+docsite-build:
+	cd docs/site && go run . -build
+
+docsite-serve:
+	cd docs/site && EVENTKIT_DOCS_ENV=dev go run .
+
+# Builds into a temp dir, then fails on a broken internal link, a Go block that doesn't compile,
+# or an API name that no longer exists.
+docsite-exercise:
+	cd docs/site && go test -race -count=1 ./... && go run . -exercise
 
 # local-ci's pre-push hook (scripts/local-ci). It runs make prepush, or make ci when the repo's
 # CI_MODE is local.
