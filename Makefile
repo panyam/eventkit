@@ -1,4 +1,4 @@
-.PHONY: test test-race lint tidy testpg docsite-build docsite-serve docsite-exercise hooks prepush ci ci-test
+.PHONY: test test-race lint tidy testpg docsite-build docsite-serve docsite-exercise docsite-check hooks prepush ci ci-test
 
 # Every module: the core, then redis and gorm. Redis tests use miniredis, and gorm tests use
 # SQLite, so nothing here needs Docker.
@@ -32,6 +32,11 @@ docsite-serve:
 # or an API name that no longer exists.
 docsite-exercise:
 	cd docs/site && go test -race -count=1 ./... && go run . -exercise
+
+# docsite-diet's budgets on every page written for the site: prose share, table cells, paragraph
+# length, ticket numbers, diagrams. The READMEs it renders are measured and never fail.
+docsite-check:
+	python3 scripts/docsite-audit.py docs/site --check
 
 # local-ci's pre-push hook (scripts/local-ci). It runs make prepush, or make ci when the repo's
 # CI_MODE is local.
