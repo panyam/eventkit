@@ -1,0 +1,4 @@
+# A bare `go build` leaves a binary behind.
+/eventkit
+*.test
+*.out
