@@ -17,7 +17,7 @@ import (
 	ekgorm "github.com/panyam/eventkit/gorm"
 )
 
-// PGEnv names the variable holding a Postgres DSN. make testpg sets it.
+// PGEnv is the variable holding a Postgres DSN. make testpg sets it.
 const PGEnv = "EVENTKIT_TEST_PG_DSN"
 
 var tableSeq atomic.Int64

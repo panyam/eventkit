@@ -49,7 +49,7 @@ type Log[T any] struct {
 
 // LogOptions configures a Log.
 type LogOptions[T any] struct {
-	// Table names the table. The default is DefaultTable.
+	// Table is the table name. The default is DefaultTable.
 	Table string
 	// TTL sets each row's expiry. 0 keeps rows until Truncate.
 	TTL time.Duration
@@ -63,7 +63,7 @@ type LogOptions[T any] struct {
 }
 
 // NewLog returns a Log on db, creating its table unless SkipAutoMigrate
-// is set. The caller owns db.
+// is set. The caller closes db.
 func NewLog[T any](db *gorm.DB, opts LogOptions[T]) (*Log[T], error) {
 	if db == nil {
 		return nil, errors.New("ekgorm.NewLog: db is required")

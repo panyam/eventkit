@@ -10,7 +10,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// AddrEnv names the variable that points tests at a real Redis.
+// AddrEnv is the variable that points tests at a real Redis.
 const AddrEnv = "EVENTKIT_TEST_REDIS_ADDR"
 
 // NewClient returns a client on an empty Redis, closed when the test

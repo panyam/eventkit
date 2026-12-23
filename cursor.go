@@ -9,7 +9,7 @@ import (
 // AppendRequest.Cursor itself. Say two replicas write the same stream,
 // each with its own counter. Both mint "1", and a reader resuming after
 // "1" skips the second replica's first entry. So a provider's cursors
-// must increase and stay unique across every writer of a stream.
+// must increase and never repeat across every writer of a stream.
 //
 //   - InProcessCursors counts per stream in memory. It works for one
 //     writer, and it restarts at 1 when the process does.
@@ -51,8 +51,8 @@ type Incrementer interface {
 }
 
 // Int64IncrCursors mints cursors from a shared Incrementer, one key per
-// stream. With a counter shared across replicas, cursors stay unique and
-// increasing across every writer, and survive restarts.
+// stream. With a counter shared across replicas, cursors increase and never
+// repeat across every writer, and survive restarts.
 type Int64IncrCursors struct {
 	incr   Incrementer
 	prefix string

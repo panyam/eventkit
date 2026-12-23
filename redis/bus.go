@@ -18,7 +18,7 @@ import (
 //
 // By default a message on the wire is the publisher's 32-character
 // origin marker, a "|", then the encoded value. A BusOptions.Marker
-// changes that: the marker rides inside the value, and the wire carries
+// changes that: the marker goes inside the value, and the wire has
 // the encoded value alone. mcpkit uses a Marker so its events keep their
 // existing wire shape.
 type Bus[T any] struct {
@@ -41,7 +41,7 @@ type OriginMarker[T any] interface {
 	// Stamp returns v carrying origin. It must not change the caller's
 	// copy of v through shared maps or slices.
 	Stamp(v T, origin string) T
-	// Origin returns the marker v carries, or "".
+	// Origin returns the marker in v, or "".
 	Origin(v T) string
 	// Strip returns v without a marker. The Bus calls it on every
 	// received value before the Handler runs.

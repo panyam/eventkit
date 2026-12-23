@@ -17,7 +17,7 @@ import (
 // subscribed, misses messages. Use a Log when a reader must catch up.
 //
 // A Bus never hands a process its own publish. Each Bus has an origin
-// marker, stamps it on what it publishes, and drops messages that carry
+// marker, stamps it on what it publishes, and drops messages that have
 // its own marker. The publisher has already handled its event locally.
 //
 // The Handler given at construction runs once per message, on Run's

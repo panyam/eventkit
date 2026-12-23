@@ -20,7 +20,7 @@ type Sweeper struct {
 
 // SweeperOptions configures a Sweeper.
 type SweeperOptions struct {
-	// Table names the Log's table. The default is DefaultTable.
+	// Table is the Log's table. The default is DefaultTable.
 	Table string
 	// Interval sets the time between sweeps. The default is one minute.
 	Interval time.Duration

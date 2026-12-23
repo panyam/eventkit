@@ -14,7 +14,7 @@ const DefaultPrefix = "eventkit"
 
 // Options configures a Redis-backed Log or Bus.
 type Options struct {
-	// Client is required. The caller owns it, and Close here never
+	// Client is required. The caller closes it. Close here never
 	// closes it. A *redis.Client and a *redis.ClusterClient both fit.
 	Client redis.UniversalClient
 

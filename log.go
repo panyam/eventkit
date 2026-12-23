@@ -13,8 +13,8 @@ import (
 //
 // Cursors are base-10 int64 strings, compared numerically ("100" sorts
 // after "9"). The empty cursor sits before the first entry. Within a
-// stream, cursors increase in append order. Minted cursors increase and
-// stay unique within a stream; some backends share one counter across
+// stream, cursors increase in append order. Minted cursors increase within a
+// stream and never repeat; some backends share one counter across
 // streams, and callers mustn't rely on that. A Log mints the cursor when
 // AppendRequest.Cursor is empty; otherwise it stores the caller's cursor
 // as given. Don't mix the two in one stream: a minted cursor can collide
@@ -71,7 +71,7 @@ type Entry[T any] struct {
 	Value  T
 }
 
-// AppendRequest names the stream and the value. Cursor is optional: empty
+// AppendRequest gives the stream and the value. Cursor is optional: empty
 // asks the Log to mint one.
 type AppendRequest[T any] struct {
 	Stream string
@@ -109,7 +109,7 @@ type TailResponse[T any] struct {
 	Entries []Entry[T]
 }
 
-// LatestRequest names a stream.
+// LatestRequest gives a stream.
 type LatestRequest struct {
 	Stream string
 }
