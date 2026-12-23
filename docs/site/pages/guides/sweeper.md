@@ -4,7 +4,8 @@ flowchart LR
   S[Sweeper.Run] -->|every Interval| D{expires_at < now?}
   D -->|yes| X[DELETE]
   X --> T
-  R[Read] -->|Truncated if After < oldest| T
+  X --> F[raise the floor]
+  R[Read] -->|Truncated if From <= floor| T
 ```
 
 | Part | Job |
@@ -52,12 +53,13 @@ A second DELETE of the same rows finds nothing.
 
 ## Item 3: Expect `Truncated` after a sweep
 
-A reader below the oldest remaining row gets `Truncated`.
+Each sweep raises the stream's floor to the highest cursor it deleted.
 
-| Reader's `After` | Oldest row left | `Truncated` |
+| Reader's `From` | Highest cursor swept | `Truncated` |
 |---|---|---|
-| 4 | 10 | true |
-| 12 | 10 | false |
+| 4 | 9 | true |
+| 9 | 9 | true |
+| 10 | 9 | false |
 
 ## Item 4: Call `SweepOnce` from a test or a cron job
 

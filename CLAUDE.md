@@ -20,12 +20,12 @@ make docsite-check     # docsite-diet budgets on every site page
 
 | Path | What |
 |---|---|
-| `log.go`, `memory.go` | `Log` interface, cursor helpers, `MemoryLog` |
+| `log.go`, `memory.go` | `Log` interface, `Rules`, `Advance`, `MemoryLog` |
 | `bus.go` | `Bus` interface, `Hub` and `MemoryBus` |
-| `cursor.go` | `CursorProvider`s, `CursorProvidingStore` |
+| `cursor.go` | `EncodeUint64`, `EncodeTime` and their decoders |
 | `codec.go` | `Codec`, `JSONCodec` |
 | `conformance/` | `RunLog`, `RunBus`; every backend runs them |
-| `redis/` (module `ekredis`) | `Log` on Redis Streams, `Bus` on pubsub, `redistest` |
+| `redis/` (module `ekredis`) | `Log` in sorted sets, `Bus` on pubsub, `redistest` |
 | `gorm/` (module `ekgorm`) | `Log` on Postgres and SQLite, `Sweeper` |
 | `docs/site/` (own module) | the docs site; `docs/site/README.md` explains it |
 

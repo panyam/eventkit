@@ -1,6 +1,6 @@
 # ekgorm
 
-`github.com/panyam/eventkit/gorm` puts eventkit's `Log` in a SQL table through GORM. It's tested
+`github.com/panyam/eventkit/gorm` puts eventkit's `Log` in SQL tables through GORM. It's tested
 on Postgres and SQLite. Every process pointed at the same database shares the streams.
 
 ```bash
@@ -38,10 +38,11 @@ func Start(ctx context.Context, db *gorm.DB) (*ekgorm.Log[Message], error) {
 
 | `LogOptions` field | Default | Meaning |
 |---|---|---|
-| `Table` | `"eventkit_log"` | table that holds every stream's rows |
+| `Table` | `"eventkit_log"` | entries table; the streams table adds `_streams` |
+| `Rules` | none | the cursor checks Append runs |
 | `TTL` | 0, keep until Truncate | each row's expiry |
 | `Codec` | `eventkit.JSONCodec` | encodes values to bytes |
-| `PollInterval` | 200ms | how often `Wait` checks `Latest` |
+| `PollInterval` | 200ms | how often `Wait` checks the Version |
 | `SkipAutoMigrate` | false | leave the schema to your migration tool |
 
 | `SweeperOptions` field | Default | Meaning |
@@ -50,31 +51,49 @@ func Start(ctx context.Context, db *gorm.DB) (*ekgorm.Log[Message], error) {
 | `Interval` | 1 minute | time between sweeps |
 | `Logger` | `log.Printf` | reports sweeps that delete rows, and failures |
 
-## Table
+## Tables
 
 ```mermaid
 flowchart LR
-  A[Append] -- "INSERT, expires_at = now + TTL" --> T[("eventkit_log")]
-  R[Read] -- "WHERE stream = S AND cursor > After" --> T
+  A[Append] -- "lock the stream row, INSERT" --> T[("eventkit_log")]
+  A -- "version, mint, top" --> ST[("eventkit_log_streams")]
+  R[Read] -- "WHERE stream = S AND cursor >= From" --> T
   S[Sweeper, every Interval] -- "DELETE WHERE expires_at < now" --> T
+  S -- "raise floor" --> ST
 ```
 
-| Column | Type | Meaning |
+| `eventkit_log` column | Type | Meaning |
 |---|---|---|
-| `id` | autoincrement | insertion order; supplies minted cursors |
-| `stream` | text | stream name, indexed with `cursor` |
-| `cursor` | int64 | the caller's cursor, or a copy of `id` |
+| `seq` | autoincrement | insertion order; orders equal cursors |
+| `stream` | text | stream name |
+| `entry_id` | bytes | the entry's ID; unique with `stream` |
+| `cursor` | bytes | the entry's cursor; indexed with `stream` |
 | `payload` | bytes | the encoded value |
 | `expires_at` | nullable time | set from `TTL`; the Sweeper deletes past it |
 
+| `eventkit_log_streams` column | Meaning |
+|---|---|
+| `stream` | primary key |
+| `version` | Appends so far; `Wait` polls it |
+| `mint` | the last minted cursor's number |
+| `top` | the highest cursor the stream has held |
+| `floor` | the highest cursor removed |
+
 ## Cursors and eviction
 
-A minted cursor is the row's `id`, so minted cursors increase across all streams. A caller's
-cursors may arrive in any order. Read filters by cursor value and returns rows in insertion order.
+Cursors and IDs are bytes, so Postgres and SQLite compare them byte by byte, with no collation.
 
-The Log has no per-stream cap. Rows expire after `TTL`, and a `Sweeper` deletes them. Read reports
-`Truncated` when `After` is below the oldest cursor the stream still holds.
+Append and Truncate lock the stream's row first. Appends to one stream take turns, and each waiting
+Append holds a connection. Size the pool for your busiest stream.
+
+The Log has no per-stream cap. Rows expire after `TTL`, and a `Sweeper` deletes them. Each sweep
+raises the stream's floor, so a Read from an older cursor reports `Truncated`.
 
 Run one Sweeper per replica. Two sweepers deleting the same rows does no harm.
 
 `Wait` polls, since SQL has no portable way to block on an insert.
+
+## Upgrading from v0.0.1
+
+The `cursor` column changed from int64 to bytes, and AutoMigrate can't convert it. Point the Log at a
+new `Table`, or drop the old one first.

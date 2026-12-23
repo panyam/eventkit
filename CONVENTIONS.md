@@ -20,22 +20,28 @@ Method(ctx context.Context, req XRequest) (XResponse, error)
   and the shape maps one to one onto a gRPC service.
 - The error is for storage failures: a dropped connection, a failed transaction, a bad encoding.
   Routine absence goes in the response, as an empty cursor, no entries, or `Truncated`.
-- A malformed argument, such as a cursor that isn't a number, returns `ErrBadCursor` or a
-  similar sentinel.
+- A malformed or rejected argument returns a sentinel: `ErrBadCursor`, `ErrBadID`,
+  `ErrCursorOutOfOrder` or `ErrCursorTaken`.
 
 ## Concurrency
 
 Every implementation is safe for concurrent use and does its own locking. Callers hold no lock
 around a call.
 
-## Cursors
+## IDs and cursors
 
-- A cursor is a non-negative base-10 int64 string, compared numerically. `""` sits before the
-  first entry.
-- Reads are strictly after a cursor.
-- Minted cursors increase within a stream and never repeat.
-- `Truncated` may be conservative. It must be true when entries after the cursor are gone, and it
-  must be false when nothing was ever removed from the stream.
+- An ID is unique within a stream while its entry is kept. An Append with a kept ID stores nothing
+  and returns the stored entry with `Duplicate` set.
+- A cursor is a string, compared as bytes. Ties are allowed, and equal cursors keep append order.
+  `""` sits before the first entry.
+- Neither may contain a NUL byte.
+- Reads include `From`. A page never ends partway through one cursor's entries, and entries at
+  `From` don't count against `Limit`.
+- Minted cursors increase within a stream. A backend mints them with `EncodeUint64`.
+- A backend takes `Rules` as an option and enforces both fields.
+- A stream keeps its Version and its highest cursor through eviction and Truncate.
+- `Truncated` may be conservative. It must be true when entries at or after `From` are gone, and
+  false when nothing was ever removed from the stream.
 
 ## Constructors
 

@@ -1,21 +1,22 @@
 ```mermaid
 flowchart LR
-  B[your backend] --> F["newLog(t)"]
-  F --> RL[conformance.RunLog<br/>18 subtests]
+  B[your backend] --> F["newLog(t, rules)"]
+  F --> RL[conformance.RunLog<br/>25 subtests]
   B --> P["newPair(t, a, b)"]
   P --> RB[conformance.RunBus<br/>4 subtests]
 ```
 
 | Suite | You supply | It checks |
 |---|---|---|
-| `conformance.RunLog` | a func returning an empty `Log[string]` | cursors, Read, Tail, Truncate, Wait |
+| `conformance.RunLog` | a func returning an empty `Log[string]` with given `Rules` | IDs, cursors, Read, Truncate, Wait, Rules |
 | `conformance.RunBus` | a func returning two connected Buses | delivery, self-drop, topics, Close |
 
 Every backend in this repo runs both suites. The suites import only the standard library.
 
-## Item 1: Return a fresh, empty Log for every subtest
+## Item 1: Return a fresh, empty Log that enforces the given Rules
 
-Each subtest calls your function. With a shared Log, one subtest would see entries from another.
+Each subtest calls your function, some with `Rules` set. With a shared Log, one subtest would see
+entries from another.
 
 ```go
 package mylog
@@ -28,20 +29,19 @@ import (
 )
 
 func TestLogConformance(t *testing.T) {
-	conformance.RunLog(t, func(t *testing.T) eventkit.Log[string] {
-		return eventkit.NewMemoryLog[string](eventkit.MemoryOptions{MaxPerStream: 50})
-	}, conformance.LogOptions{MaxPerStream: 50, AnyOrderCursors: true})
+	conformance.RunLog(t, func(t *testing.T, rules eventkit.Rules) eventkit.Log[string] {
+		return eventkit.NewMemoryLog[string](eventkit.MemoryOptions{MaxPerStream: 50, Rules: rules})
+	}, conformance.LogOptions{MaxPerStream: 50})
 }
 ```
 
-## Item 2: Tell the suite your cap and your cursor rules
+## Item 2: Tell the suite your cap
 
 | `conformance.LogOptions` field | Set it to |
 |---|---|
 | `MaxPerStream` | the cap your Log was built with; 0 skips the eviction subtest |
-| `AnyOrderCursors` | true when caller cursors may arrive in any order |
 
-A Redis Log needs increasing caller cursors, so it leaves `AnyOrderCursors` false.
+Every backend supports every `Rules` value, so the suite runs all of them.
 
 ## Item 3: Build two Buses on one backend for `RunBus`
 
@@ -77,10 +77,11 @@ func TestBusConformance(t *testing.T) {
 
 | Subtests named | Check in your backend |
 |---|---|
-| `Read…` | the strictly-after filter and `Next` |
-| `Truncate…`, `EvictionMarksTruncated` | the floor and `Truncated` |
-| `MintedCursors…`, `ConcurrentAppendsAllLand` | minting under concurrent Appends |
-| `Wait…` | wake-up on Append and on context end |
+| `Read…`, `Ties…`, `CursorsCompareAsBytes` | the inclusive `From`, byte order, whole cursors per page |
+| `Duplicate…`, `ConcurrentDuplicateID…` | the ID check, under concurrent Appends |
+| `…Truncate…`, `EvictionMarksTruncated` | the floor and `Truncated` |
+| `InOrder…`, `Unique…` | the `Rules` checks and their errors |
+| `Wait…` | the Version, and wake-up on Append and on context end |
 
 ## Item 5: Run the suites against a real server too
 

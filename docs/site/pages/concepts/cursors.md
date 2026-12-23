@@ -1,43 +1,77 @@
 ```mermaid
 flowchart LR
-  subgraph S["stream room1, MaxPerStream 3"]
+  subgraph S["stream room1"]
     direction LR
-    G1[1]:::gone --> G2[2]:::gone --> E3[3] --> E4[4] --> E5[5]
+    A["a @1"] --> B["b @2"] --> C["c @2"] --> D["d @3"]
   end
-  F[floor = 2] -.-> G2
-  R["Read After 3"] -.->|returns 4, 5| E4
-  classDef gone fill:#eee,stroke:#bbb,color:#999,stroke-dasharray: 4 3
+  P["reader at 2, saw b"] -.->|Read From 2| B
+  P -.->|keeps| C
+  P -.->|keeps| D
 ```
 
 | Term | Meaning |
 |---|---|
-| cursor | base-10 int64 string; `""` sits before the first entry |
-| `After` | Read returns entries with a greater cursor |
-| `Next` | the cursor to pass on the following Read |
-| floor | newest cursor removed by eviction or `Truncate` |
-| `Truncated` | entries after `After` may be gone |
+| ID | tells entries apart; unique within a stream |
+| cursor | orders the stream; compares as bytes; ties allowed |
+| `From` | Read returns entries at or after this cursor |
+| `Position` | the reader's last cursor and the IDs it saw there |
+| floor | highest cursor removed by eviction or `Truncate` |
+| `Truncated` | entries at or after `From` may be gone |
+| `Version` | the stream's append count, for `Wait` |
 
-## Item 1: Read strictly after the last cursor you saw
+## Item 1: Read from your last cursor, and drop what you saw there
 
-Any replica on the same backend returns each later entry once.
+A Read includes `From`, so ties at the reader's cursor come back. `Advance` drops the ones it saw.
 
-| `After` | Entries returned, stream holds 3, 4, 5 |
+```go run
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/panyam/eventkit"
+)
+
+func main() {
+	ctx := context.Background()
+	log := eventkit.NewMemoryLog[string](eventkit.MemoryOptions{})
+	add := func(id string, n uint64) {
+		req := eventkit.AppendRequest[string]{Stream: "room1", ID: id, Cursor: eventkit.EncodeUint64(n), Value: id}
+		if _, err := log.Append(ctx, req); err != nil {
+			panic(err)
+		}
+	}
+	add("a", 1)
+	add("b", 2)
+
+	var pos eventkit.Position
+	read := func() {
+		page, err := log.Read(ctx, eventkit.ReadRequest{Stream: "room1", From: pos.Cursor, Limit: 10})
+		if err != nil {
+			panic(err)
+		}
+		var fresh []eventkit.Entry[string]
+		pos, fresh = eventkit.Advance(pos, page.Entries)
+		fmt.Printf("read %d, new %d:", len(page.Entries), len(fresh))
+		for _, e := range fresh {
+			fmt.Print(" ", e.ID)
+		}
+		fmt.Println()
+	}
+	read()
+	add("c", 2) // ties with b
+	add("d", 3)
+	read()
+}
+```
+
+| Output line | Why |
 |---|---|
-| `""` | 3, 4, 5 |
-| `"3"` | 4, 5 |
-| `"5"` | none |
+| `read 2, new 2: a b` | the first Read starts from the beginning |
+| `read 3, new 2: c d` | b comes back at cursor 2, and `Advance` drops it |
 
-## Item 2: Resume from `Next`, even on an empty page
-
-Store `Next` after every Read.
-
-| Read result | `Next` |
-|---|---|
-| entries returned | the last returned cursor |
-| nothing matched, stream has entries | `Latest` |
-| stream is empty | `After`, unchanged |
-
-## Item 3: Treat `Truncated` as a gap, and start again from `Latest`
+## Item 2: Treat `Truncated` as a gap
 
 Eviction or `Truncate` may have removed entries the reader never saw.
 
@@ -59,70 +93,107 @@ func main() {
 			panic(err)
 		}
 	}
-	for _, after := range []string{"1", "2", "3"} {
-		page, err := log.Read(ctx, eventkit.ReadRequest{Stream: "room1", After: after, Limit: 10})
+	for _, n := range []uint64{1, 2, 3} {
+		page, err := log.Read(ctx, eventkit.ReadRequest{Stream: "room1", From: eventkit.EncodeUint64(n), Limit: 10})
 		if err != nil {
 			panic(err)
 		}
-		fmt.Printf("after %s: %d entries, truncated %v\n", after, len(page.Entries), page.Truncated)
+		fmt.Printf("from %d: %d entries, truncated %v\n", n, len(page.Entries), page.Truncated)
 	}
 }
 ```
 
 | Output line | Why |
 |---|---|
-| `after 1: 3 entries, truncated true` | entry 2 was evicted unseen |
-| `after 2: 3 entries, truncated true` | `After` equals the floor; reported to be safe |
-| `after 3: 2 entries, truncated false` | nothing after 3 is gone |
+| `from 1: 3 entries, truncated true` | entries 1 and 2 were evicted |
+| `from 2: 3 entries, truncated true` | the floor is 2, and Read includes `From` |
+| `from 3: 3 entries, truncated false` | nothing at or after 3 is gone |
 
-## Item 4: Let the Log mint cursors, or mint all of them yourself
+A whole-stream `Truncate` raises the floor to the stream's highest cursor.
 
-An empty `AppendRequest.Cursor` asks the Log to mint one. Use one source per stream.
+## Item 3: Pick who sets the cursor
 
-| Backend | Minted cursors increase | Caller cursors |
+| Cursor set by | Fits |
+|---|---|
+| the Log, with an empty `Cursor` | one stream, any number of writers |
+| one writer with its own sequence | a session or a run with one owner |
+| a layer that hands out cursors in order | a sequencer in front of the Log |
+| each writer's clock, with `EncodeTime` | many writers; readers resume from further back |
+
+Pick one per stream. Minted cursors count 1, 2, 3 per stream, so they can sort below a writer's.
+
+## Item 4: Set `Rules` to reject cursors that would break your readers
+
+| `Rules` field | Rejects | With |
 |---|---|---|
-| memory | across all streams | any order |
-| Redis | within each stream | must exceed the stream's highest |
-| SQL | across all streams | any order |
+| `InOrder` | a cursor below the stream's highest | `ErrCursorOutOfOrder` |
+| `Unique` | a cursor the stream already holds | `ErrCursorTaken` |
 
-Portable code relies only on minted cursors increasing within one stream.
+With `InOrder`, a reader never misses an entry. Without it, a late entry below a reader's
+position is missed, unless that reader resumes from further back and keeps its own seen IDs.
 
-## Item 5: Compare cursors as numbers, never as strings
+## Item 5: Retry an Append with the same ID
 
-`"100"` comes after `"9"`. `ParseCursor` returns `ErrBadCursor` for a negative or non-numeric cursor.
+An Append with an ID the stream holds stores nothing. It returns the stored entry with
+`Duplicate` set.
 
-```go
-package cursors
+```go run
+package main
 
-import "github.com/panyam/eventkit"
+import (
+	"context"
+	"errors"
+	"fmt"
 
-// Newer reports whether cursor a comes after cursor b.
-func Newer(a, b string) (bool, error) {
-	x, err := eventkit.ParseCursor(a)
-	if err != nil {
-		return false, err
+	"github.com/panyam/eventkit"
+)
+
+func main() {
+	ctx := context.Background()
+	log := eventkit.NewMemoryLog[string](eventkit.MemoryOptions{Rules: eventkit.Rules{InOrder: true}})
+	for _, n := range []uint64{2, 2, 1} {
+		req := eventkit.AppendRequest[string]{Stream: "room1", Cursor: eventkit.EncodeUint64(n), Value: "v"}
+		_, err := log.Append(ctx, req)
+		fmt.Printf("cursor %d: out of order %v\n", n, errors.Is(err, eventkit.ErrCursorOutOfOrder))
 	}
-	y, err := eventkit.ParseCursor(b)
-	if err != nil {
-		return false, err
-	}
-	return x > y, nil
+	first, _ := log.Append(ctx, eventkit.AppendRequest[string]{Stream: "room1", ID: "msg-7", Cursor: eventkit.EncodeUint64(3), Value: "hi"})
+	retry, _ := log.Append(ctx, eventkit.AppendRequest[string]{Stream: "room1", ID: "msg-7", Cursor: eventkit.EncodeUint64(4), Value: "hi"})
+	fmt.Println("retry duplicate", retry.Duplicate, "same cursor", retry.Cursor == first.Cursor)
 }
 ```
 
-## Item 6: Wait, then Read
+| Output line | Why |
+|---|---|
+| `cursor 2: out of order false`, twice | a tie isn't below the highest |
+| `cursor 1: out of order true` | 1 is below 2 |
+| `retry duplicate true same cursor true` | the retry gets the first Append's entry |
 
-`Log.Wait` returns once the newest cursor passes `After`. A `Truncate` can still remove that entry first.
+An evicted or truncated ID can come back as a new entry.
+
+## Item 6: Encode numbers and times so bytes sort right
+
+Cursors compare as bytes, so `"10"` sorts before `"9"`.
+
+| Helper | Gives |
+|---|---|
+| `EncodeUint64(n)` | 20 zero-padded digits |
+| `EncodeTime(t)` | `EncodeUint64` of Unix nanoseconds |
+| `DecodeUint64`, `DecodeTime` | the value back, or `ErrNotEncoded` |
+
+## Item 7: Wait on the Version, then Read
+
+Every Append raises the stream's `Version`. A late entry below the reader's cursor wakes it too.
 
 ```mermaid
 sequenceDiagram
   participant C as reader
   participant L as Log
-  C->>L: Wait After 5
-  Note over L: Append cursor 6
-  L-->>C: Latest 6
-  C->>L: Read After 5
-  L-->>C: entry 6, Next 6
+  C->>L: Read From 5
+  L-->>C: entries, Version 9
+  C->>L: Wait After 9
+  Note over L: Append
+  L-->>C: Version 10
+  C->>L: Read From 5
 ```
 
 ## See also
