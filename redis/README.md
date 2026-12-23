@@ -89,8 +89,9 @@ one Lua script.
 Cursor `C` is stream entry ID `C-1`. Minted cursors count 1, 2, 3 within each stream.
 
 A caller's cursor must be above the stream's highest cursor, since a Redis stream can't take a lower
-ID. Append returns `eventkit.ErrBadCursor` otherwise. Cursors pass through Lua numbers, which hold
-integers exactly up to 2^53.
+ID. Append returns `eventkit.ErrBadCursor` otherwise.
+
+Cursors pass through Lua numbers. A Lua number holds integers exactly up to 2^53.
 
 ## Testing
 
