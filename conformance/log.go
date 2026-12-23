@@ -158,7 +158,7 @@ func RunLog(t *testing.T, newLog func(t *testing.T) eventkit.Log[string], opts L
 
 	t.Run("MintedCursorsIncreaseAndStayUnique", func(t *testing.T) {
 		l := newLog(t)
-		var prev int64
+		prev := map[string]int64{}
 		for i := range 5 {
 			stream := "a"
 			if i%2 == 1 {
@@ -172,10 +172,10 @@ func RunLog(t *testing.T, newLog func(t *testing.T) eventkit.Log[string], opts L
 			if err != nil || resp.Cursor == "" {
 				t.Fatalf("minted cursor %q: %v", resp.Cursor, err)
 			}
-			if n <= prev {
-				t.Fatalf("minted cursor %d after %d", n, prev)
+			if n <= prev[stream] {
+				t.Fatalf("minted cursor %d in %s after %d", n, stream, prev[stream])
 			}
-			prev = n
+			prev[stream] = n
 		}
 		got := mustRead(t, l, "a", "", 10).Entries
 		eq(t, len(got), 3, "entries in a")

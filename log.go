@@ -13,7 +13,9 @@ import (
 //
 // Cursors are base-10 int64 strings, compared numerically ("100" sorts
 // after "9"). The empty cursor sits before the first entry. Within a
-// stream, cursors increase in append order. A Log mints the cursor when
+// stream, cursors increase in append order. Minted cursors increase and
+// stay unique within a stream; some backends share one counter across
+// streams, and callers mustn't rely on that. A Log mints the cursor when
 // AppendRequest.Cursor is empty; otherwise it stores the caller's cursor
 // as given. Don't mix the two in one stream: a minted cursor can collide
 // with a caller's.
