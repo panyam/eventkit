@@ -1,4 +1,4 @@
-// Package ekgorm puts eventkit's Log in a SQL table through GORM. It's
+// Package ekgorm puts eventkit's Log in SQL tables through GORM. It's
 // tested on Postgres and SQLite. Every process pointed at the same
 // database shares the streams.
 package ekgorm
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/panyam/eventkit"
 )
@@ -17,52 +18,71 @@ import (
 // DefaultTable is the table a Log uses when LogOptions.Table is empty.
 const DefaultTable = "eventkit_log"
 
-// row is one entry. ID is the insertion order, and it also supplies
-// minted cursors. Cursor is the caller's cursor, or a copy of ID.
+// row is one entry. Seq is the insertion order, so it orders equal
+// cursors. Cursor and EntryID are bytes, which Postgres and SQLite both
+// compare byte by byte with no collation.
 type row struct {
-	ID        int64      `gorm:"primaryKey;autoIncrement"`
-	Stream    string     `gorm:"not null;index:,composite:stream_cursor"`
-	Cursor    int64      `gorm:"not null;index:,composite:stream_cursor"`
+	Seq       int64      `gorm:"primaryKey;autoIncrement"`
+	Stream    string     `gorm:"not null;uniqueIndex:,composite:stream_entry;index:,composite:stream_cursor"`
+	EntryID   []byte     `gorm:"column:entry_id;not null;uniqueIndex:,composite:stream_entry"`
+	Cursor    []byte     `gorm:"not null;index:,composite:stream_cursor"`
 	Payload   []byte     `gorm:"not null"`
 	ExpiresAt *time.Time `gorm:"index"`
 }
 
-// Log is an eventkit.Log in one table. Rows of every stream share it,
-// keyed by stream and cursor.
+// streamRow holds one stream's counters in the "<table>_streams" table.
+// Top is the highest cursor the stream has held, and Floor the highest
+// removed. Either is nil until it has a value.
+type streamRow struct {
+	Stream  string `gorm:"primaryKey"`
+	Version int64  `gorm:"not null;default:0"`
+	Mint    int64  `gorm:"not null;default:0"`
+	Top     []byte
+	Floor   []byte
+}
+
+// Log is an eventkit.Log in two tables. Entries of every stream share
+// the entries table. The "<table>_streams" table has one row per stream
+// with its Version, mint counter, top and floor.
 //
-// A caller's cursors may arrive in any order; Read filters by cursor
-// value and returns rows in insertion order. A minted cursor is the
-// row's autoincrement ID, so minted cursors increase across all streams.
+// Append runs in one transaction. Its first statement updates the
+// stream's row, which locks it on Postgres, so Appends to one stream
+// take turns. SQLite serializes all writers anyway.
 //
 // The Log doesn't cap streams by count. Each row expires after
-// LogOptions.TTL, and a Sweeper deletes expired rows. Read reports
-// Truncated when After is below the oldest cursor the stream keeps.
+// LogOptions.TTL, and a Sweeper deletes expired rows and raises each
+// stream's floor.
 //
-// Wait polls Latest every LogOptions.PollInterval.
+// Wait polls the stream's Version every LogOptions.PollInterval.
 type Log[T any] struct {
-	db    *gorm.DB
-	table string
-	codec eventkit.Codec[T]
-	ttl   time.Duration
-	poll  time.Duration
+	db      *gorm.DB
+	table   string
+	streams string
+	codec   eventkit.Codec[T]
+	ttl     time.Duration
+	poll    time.Duration
+	rules   eventkit.Rules
 }
 
 // LogOptions configures a Log.
 type LogOptions[T any] struct {
-	// Table is the table name. The default is DefaultTable.
+	// Table is the entries table. The streams table is Table +
+	// "_streams". The default is DefaultTable.
 	Table string
+	// Rules are the cursor checks Append runs.
+	Rules eventkit.Rules
 	// TTL sets each row's expiry. 0 keeps rows until Truncate.
 	TTL time.Duration
 	// Codec encodes values. The default is eventkit.JSONCodec.
 	Codec eventkit.Codec[T]
-	// PollInterval sets how often Wait checks for a new entry. The
-	// default is 200ms.
+	// PollInterval sets how often Wait checks the Version. The default
+	// is 200ms.
 	PollInterval time.Duration
 	// SkipAutoMigrate leaves the schema to an outside migration tool.
 	SkipAutoMigrate bool
 }
 
-// NewLog returns a Log on db, creating its table unless SkipAutoMigrate
+// NewLog returns a Log on db, creating its tables unless SkipAutoMigrate
 // is set. The caller closes db.
 func NewLog[T any](db *gorm.DB, opts LogOptions[T]) (*Log[T], error) {
 	if db == nil {
@@ -77,93 +97,159 @@ func NewLog[T any](db *gorm.DB, opts LogOptions[T]) (*Log[T], error) {
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 200 * time.Millisecond
 	}
+	l := &Log[T]{db: db, table: opts.Table, streams: streamsTable(opts.Table), codec: opts.Codec,
+		ttl: opts.TTL, poll: opts.PollInterval, rules: opts.Rules}
 	if !opts.SkipAutoMigrate {
-		if err := db.Table(opts.Table).AutoMigrate(&row{}); err != nil {
-			return nil, fmt.Errorf("ekgorm: migrate %s: %w", opts.Table, err)
+		if err := db.Table(l.table).AutoMigrate(&row{}); err != nil {
+			return nil, fmt.Errorf("ekgorm: migrate %s: %w", l.table, err)
+		}
+		if err := db.Table(l.streams).AutoMigrate(&streamRow{}); err != nil {
+			return nil, fmt.Errorf("ekgorm: migrate %s: %w", l.streams, err)
 		}
 	}
-	return &Log[T]{db: db, table: opts.Table, codec: opts.Codec, ttl: opts.TTL, poll: opts.PollInterval}, nil
+	return l, nil
 }
 
-func (l *Log[T]) q(ctx context.Context) *gorm.DB {
-	return l.db.WithContext(ctx).Table(l.table)
+func streamsTable(table string) string { return table + "_streams" }
+
+// Rules implements eventkit.Log.
+func (l *Log[T]) Rules() eventkit.Rules { return l.rules }
+
+func (l *Log[T]) entries(tx *gorm.DB, stream string) *gorm.DB {
+	return tx.Table(l.table).Where("stream = ?", stream)
 }
 
-// Append implements eventkit.Log. A minted cursor costs one more UPDATE
-// in the same transaction, because the ID is known only after the INSERT.
+// lockStream creates the stream's row if it's missing, locks it, and
+// returns it.
+func lockStream(tx *gorm.DB, table, stream string) (streamRow, error) {
+	if err := tx.Table(table).Clauses(clause.OnConflict{DoNothing: true}).Create(&streamRow{Stream: stream}).Error; err != nil {
+		return streamRow{}, err
+	}
+	if err := tx.Table(table).Where("stream = ?", stream).Update("version", gorm.Expr("version")).Error; err != nil {
+		return streamRow{}, err
+	}
+	var st streamRow
+	err := tx.Table(table).Where("stream = ?", stream).Take(&st).Error
+	return st, err
+}
+
+// raiseFloor sets the stream's floor to c when c is above it. The caller
+// holds the stream's lock and passes its row.
+func raiseFloor(tx *gorm.DB, table string, st streamRow, c []byte) error {
+	if c == nil || (st.Floor != nil && string(c) <= string(st.Floor)) {
+		return nil
+	}
+	return tx.Table(table).Where("stream = ?", st.Stream).Update("floor", c).Error
+}
+
+// Append implements eventkit.Log.
 func (l *Log[T]) Append(ctx context.Context, req eventkit.AppendRequest[T]) (eventkit.AppendResponse, error) {
-	c, err := eventkit.ParseCursor(req.Cursor)
-	if err != nil {
+	if err := eventkit.CheckAppend(req); err != nil {
 		return eventkit.AppendResponse{}, err
 	}
 	body, err := l.codec.Encode(req.Value)
 	if err != nil {
 		return eventkit.AppendResponse{}, fmt.Errorf("ekgorm: encode: %w", err)
 	}
-	r := row{Stream: req.Stream, Cursor: c, Payload: body}
-	if l.ttl > 0 {
-		exp := time.Now().Add(l.ttl)
-		r.ExpiresAt = &exp
+	id := req.ID
+	if id == "" {
+		id = eventkit.NewID()
 	}
-	if req.Cursor != "" {
-		if err := l.q(ctx).Create(&r).Error; err != nil {
-			return eventkit.AppendResponse{}, err
-		}
-		return eventkit.AppendResponse{Cursor: req.Cursor}, nil
-	}
+	var resp eventkit.AppendResponse
 	err = l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		st, err := lockStream(tx, l.streams, req.Stream)
+		if err != nil {
+			return err
+		}
+		var held []row
+		if err := l.entries(tx, req.Stream).Select("cursor").Where("entry_id = ?", []byte(id)).Limit(1).Find(&held).Error; err != nil {
+			return err
+		}
+		if len(held) > 0 {
+			resp = eventkit.AppendResponse{ID: id, Cursor: string(held[0].Cursor), Duplicate: true}
+			return nil
+		}
+		cursor, mint := req.Cursor, st.Mint
+		if cursor == "" {
+			mint++
+			cursor = eventkit.EncodeUint64(uint64(mint))
+		}
+		if l.rules.InOrder && st.Top != nil && cursor < string(st.Top) {
+			return eventkit.ErrCursorOutOfOrder
+		}
+		if l.rules.Unique {
+			var n int64
+			if err := l.entries(tx, req.Stream).Where("cursor = ?", []byte(cursor)).Count(&n).Error; err != nil {
+				return err
+			}
+			if n > 0 {
+				return eventkit.ErrCursorTaken
+			}
+		}
+		r := row{Stream: req.Stream, EntryID: []byte(id), Cursor: []byte(cursor), Payload: body}
+		if l.ttl > 0 {
+			exp := time.Now().Add(l.ttl)
+			r.ExpiresAt = &exp
+		}
 		if err := tx.Table(l.table).Create(&r).Error; err != nil {
 			return err
 		}
-		return tx.Table(l.table).Where("id = ?", r.ID).Update("cursor", r.ID).Error
+		top := st.Top
+		if top == nil || cursor > string(top) {
+			top = []byte(cursor)
+		}
+		err = tx.Table(l.streams).Where("stream = ?", req.Stream).
+			Updates(map[string]any{"version": st.Version + 1, "mint": mint, "top": top}).Error
+		if err != nil {
+			return err
+		}
+		resp = eventkit.AppendResponse{ID: id, Cursor: cursor}
+		return nil
 	})
 	if err != nil {
 		return eventkit.AppendResponse{}, err
 	}
-	return eventkit.AppendResponse{Cursor: eventkit.FormatCursor(r.ID)}, nil
+	return resp, nil
 }
 
-// Read implements eventkit.Log.
+// Read implements eventkit.Log. It reads the stream's row first, so the
+// Version it returns is never newer than the entries.
 func (l *Log[T]) Read(ctx context.Context, req eventkit.ReadRequest) (eventkit.ReadResponse[T], error) {
-	after, err := eventkit.ParseCursor(req.After)
-	if err != nil {
+	if err := eventkit.CheckCursor(req.From); err != nil {
 		return eventkit.ReadResponse[T]{}, err
 	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 1
-	}
-	q := l.q(ctx).Where("stream = ?", req.Stream)
-	if req.After != "" {
-		q = q.Where("cursor > ?", after)
-	}
-	var rows []row
-	if err := q.Order("id ASC").Limit(limit).Find(&rows).Error; err != nil {
+	limit := max(req.Limit, 1)
+	db := l.db.WithContext(ctx)
+	var sts []streamRow
+	if err := db.Table(l.streams).Where("stream = ?", req.Stream).Limit(1).Find(&sts).Error; err != nil {
 		return eventkit.ReadResponse[T]{}, err
 	}
-	out := eventkit.ReadResponse[T]{Next: req.After}
-	if out.Entries, err = l.decode(rows); err != nil {
+	var out eventkit.ReadResponse[T]
+	if len(sts) > 0 {
+		out.Version = sts[0].Version
+		out.Truncated = req.From != "" && sts[0].Floor != nil && req.From <= string(sts[0].Floor)
+	}
+	var at, after, rest []row
+	page := l.entries(db, req.Stream)
+	if req.From != "" {
+		if err := l.entries(db, req.Stream).Where("cursor = ?", []byte(req.From)).Order("seq").Find(&at).Error; err != nil {
+			return eventkit.ReadResponse[T]{}, err
+		}
+		page = page.Where("cursor > ?", []byte(req.From))
+	}
+	if err := page.Order("cursor, seq").Limit(limit).Find(&after).Error; err != nil {
 		return eventkit.ReadResponse[T]{}, err
 	}
-	if n := len(out.Entries); n > 0 {
-		out.Next = out.Entries[n-1].Cursor
-	} else {
-		latest, err := l.Latest(ctx, eventkit.LatestRequest{Stream: req.Stream})
+	if len(after) == limit {
+		last := after[len(after)-1]
+		err := l.entries(db, req.Stream).Where("cursor = ? AND seq > ?", last.Cursor, last.Seq).Order("seq").Find(&rest).Error
 		if err != nil {
 			return eventkit.ReadResponse[T]{}, err
 		}
-		if latest.Cursor != "" {
-			out.Next = latest.Cursor
-		}
 	}
-	if after > 0 {
-		var oldest struct{ V *int64 }
-		if err := l.q(ctx).Where("stream = ?", req.Stream).Select("MIN(cursor) AS v").Scan(&oldest).Error; err != nil {
-			return eventkit.ReadResponse[T]{}, err
-		}
-		out.Truncated = oldest.V != nil && after < *oldest.V
-	}
-	return out, nil
+	var err error
+	out.Entries, err = l.decode(append(append(at, after...), rest...))
+	return out, err
 }
 
 // Tail implements eventkit.Log.
@@ -172,7 +258,7 @@ func (l *Log[T]) Tail(ctx context.Context, req eventkit.TailRequest) (eventkit.T
 		return eventkit.TailResponse[T]{}, nil
 	}
 	var rows []row
-	if err := l.q(ctx).Where("stream = ?", req.Stream).Order("id DESC").Limit(req.N).Find(&rows).Error; err != nil {
+	if err := l.entries(l.db.WithContext(ctx), req.Stream).Order("cursor DESC, seq DESC").Limit(req.N).Find(&rows).Error; err != nil {
 		return eventkit.TailResponse[T]{}, err
 	}
 	for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
@@ -182,56 +268,74 @@ func (l *Log[T]) Tail(ctx context.Context, req eventkit.TailRequest) (eventkit.T
 	return eventkit.TailResponse[T]{Entries: entries}, err
 }
 
-// Latest implements eventkit.Log. It returns the cursor of the row
-// inserted last.
+// Latest implements eventkit.Log.
 func (l *Log[T]) Latest(ctx context.Context, req eventkit.LatestRequest) (eventkit.LatestResponse, error) {
 	var rows []row
-	if err := l.q(ctx).Select("cursor").Where("stream = ?", req.Stream).Order("id DESC").Limit(1).Find(&rows).Error; err != nil {
+	if err := l.entries(l.db.WithContext(ctx), req.Stream).Select("cursor").Order("cursor DESC").Limit(1).Find(&rows).Error; err != nil {
 		return eventkit.LatestResponse{}, err
 	}
 	if len(rows) == 0 {
 		return eventkit.LatestResponse{}, nil
 	}
-	return eventkit.LatestResponse{Cursor: eventkit.FormatCursor(rows[0].Cursor)}, nil
+	return eventkit.LatestResponse{Cursor: string(rows[0].Cursor)}, nil
 }
 
 // Truncate implements eventkit.Log.
 func (l *Log[T]) Truncate(ctx context.Context, req eventkit.TruncateRequest) (eventkit.TruncateResponse, error) {
-	through, err := eventkit.ParseCursor(req.Through)
+	if err := eventkit.CheckCursor(req.Through); err != nil {
+		return eventkit.TruncateResponse{}, err
+	}
+	var removed int64
+	err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		st, err := lockStream(tx, l.streams, req.Stream)
+		if err != nil {
+			return err
+		}
+		del := l.entries(tx, req.Stream)
+		floor := st.Top
+		if req.Through != "" {
+			var last []row
+			if err := l.entries(tx, req.Stream).Select("cursor").Where("cursor <= ?", []byte(req.Through)).
+				Order("cursor DESC").Limit(1).Find(&last).Error; err != nil {
+				return err
+			}
+			if len(last) == 0 {
+				return nil
+			}
+			floor = last[0].Cursor
+			del = del.Where("cursor <= ?", []byte(req.Through))
+		}
+		res := del.Delete(&row{})
+		if res.Error != nil {
+			return res.Error
+		}
+		removed = res.RowsAffected
+		if removed == 0 {
+			return nil
+		}
+		return raiseFloor(tx, l.streams, st, floor)
+	})
 	if err != nil {
 		return eventkit.TruncateResponse{}, err
 	}
-	q := l.q(ctx).Where("stream = ?", req.Stream)
-	if req.Through != "" {
-		q = q.Where("cursor <= ?", through)
-	}
-	res := q.Delete(&row{})
-	if res.Error != nil {
-		return eventkit.TruncateResponse{}, res.Error
-	}
-	return eventkit.TruncateResponse{Removed: int(res.RowsAffected)}, nil
+	return eventkit.TruncateResponse{Removed: int(removed)}, nil
 }
 
 // Wait implements eventkit.Log.
 func (l *Log[T]) Wait(ctx context.Context, req eventkit.WaitRequest) (eventkit.WaitResponse, error) {
-	after, err := eventkit.ParseCursor(req.After)
-	if err != nil {
-		return eventkit.WaitResponse{}, err
-	}
 	tick := time.NewTicker(l.poll)
 	defer tick.Stop()
 	for {
-		latest, err := l.Latest(ctx, eventkit.LatestRequest{Stream: req.Stream})
+		var sts []streamRow
+		err := l.db.WithContext(ctx).Table(l.streams).Select("version").Where("stream = ?", req.Stream).Limit(1).Find(&sts).Error
 		if err != nil {
 			if ctx.Err() != nil {
 				return eventkit.WaitResponse{}, ctx.Err()
 			}
 			return eventkit.WaitResponse{}, err
 		}
-		if latest.Cursor != "" {
-			if n, _ := eventkit.ParseCursor(latest.Cursor); req.After == "" || n > after {
-				return eventkit.WaitResponse{Latest: latest.Cursor}, nil
-			}
+		if len(sts) > 0 && sts[0].Version > req.After {
+			return eventkit.WaitResponse{Version: sts[0].Version}, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -241,10 +345,6 @@ func (l *Log[T]) Wait(ctx context.Context, req eventkit.WaitRequest) (eventkit.W
 	}
 }
 
-// ProvidesCursor implements eventkit.CursorProvidingStore. The Log mints
-// for every stream.
-func (l *Log[T]) ProvidesCursor(string) bool { return true }
-
 func (l *Log[T]) decode(rows []row) ([]eventkit.Entry[T], error) {
 	if len(rows) == 0 {
 		return nil, nil
@@ -253,14 +353,11 @@ func (l *Log[T]) decode(rows []row) ([]eventkit.Entry[T], error) {
 	for _, r := range rows {
 		v, err := l.codec.Decode(r.Payload)
 		if err != nil {
-			return nil, fmt.Errorf("ekgorm: decode row %d: %w", r.ID, err)
+			return nil, fmt.Errorf("ekgorm: decode row %d: %w", r.Seq, err)
 		}
-		out = append(out, eventkit.Entry[T]{Cursor: eventkit.FormatCursor(r.Cursor), Value: v})
+		out = append(out, eventkit.Entry[T]{ID: string(r.EntryID), Cursor: string(r.Cursor), Value: v})
 	}
 	return out, nil
 }
 
-var (
-	_ eventkit.Log[int]             = (*Log[int])(nil)
-	_ eventkit.CursorProvidingStore = (*Log[int])(nil)
-)
+var _ eventkit.Log[int] = (*Log[int])(nil)
