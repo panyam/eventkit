@@ -79,6 +79,9 @@ between releases shows after the next tag, or after a manual run of `pages.yml`.
 The `github-pages` environment accepts `v*` tags as well as `main`. Without the tag rule, a
 release run fails at deploy.
 
+`goapi.Attach` fails the exercise on a qualified name in a code span that no longer resolves, such
+as a removed field. An upgrade table names removed API in plain text for that reason.
+
 The root README's Go blocks use the `sketch` fence, so the exercise skips them. Complete programs
 live on the Get started page.
 
