@@ -14,5 +14,6 @@ for _ in $(seq 1 30); do
 done
 export EVENTKIT_TEST_PG_DSN="host=localhost port=$pg_port user=postgres password=eventkit dbname=eventkit sslmode=disable"
 export EVENTKIT_TEST_REDIS_ADDR="localhost:$redis_port"
-[ ! -d gorm ] || (cd gorm && go test -count=1 ./...)
+# -v shows the postgres subtests ran: with no DSN the suite runs SQLite alone and still passes.
+[ ! -d gorm ] || (cd gorm && go test -count=1 -v ./... | grep -E -- '--- [A-Z]+: TestLog/[a-z]+ |^ok|FAIL')
 [ ! -d redis ] || (cd redis && go test -count=1 ./...)
