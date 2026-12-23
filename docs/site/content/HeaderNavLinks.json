@@ -1,8 +1,15 @@
 [
-  { "name": "Overview", "url": "" },
+  { "name": "Get started", "url": "get-started/" },
+  {
+    "name": "Concepts",
+    "url": "concepts/cursors/",
+    "children": [
+      { "name": "Cursors", "url": "concepts/cursors/" }
+    ]
+  },
   {
     "name": "Packages",
-    "url": "packages/redis/",
+    "url": "",
     "children": [
       { "name": "eventkit (core)", "url": "" },
       { "name": "redis", "url": "packages/redis/" },
