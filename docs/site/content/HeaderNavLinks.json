@@ -1,20 +1,60 @@
 [
-  { "name": "Get started", "url": "get-started/" },
+  {
+    "name": "Get started",
+    "url": "get-started/"
+  },
   {
     "name": "Concepts",
     "url": "concepts/cursors/",
     "children": [
-      { "name": "Cursors", "url": "concepts/cursors/" }
+      {
+        "name": "Cursors",
+        "url": "concepts/cursors/"
+      }
+    ]
+  },
+  {
+    "name": "Guides",
+    "url": "guides/backends/",
+    "children": [
+      {
+        "name": "Pick a backend",
+        "url": "guides/backends/"
+      },
+      {
+        "name": "The Bus origin marker",
+        "url": "guides/origin-marker/"
+      },
+      {
+        "name": "Expire SQL rows",
+        "url": "guides/sweeper/"
+      },
+      {
+        "name": "Test a new backend",
+        "url": "guides/conformance/"
+      }
     ]
   },
   {
     "name": "Packages",
     "url": "",
     "children": [
-      { "name": "eventkit (core)", "url": "" },
-      { "name": "redis", "url": "packages/redis/" },
-      { "name": "gorm", "url": "packages/gorm/" }
+      {
+        "name": "eventkit (core)",
+        "url": ""
+      },
+      {
+        "name": "redis",
+        "url": "packages/redis/"
+      },
+      {
+        "name": "gorm",
+        "url": "packages/gorm/"
+      }
     ]
   },
-  { "name": "API", "url": "api/" }
+  {
+    "name": "API",
+    "url": "api/"
+  }
 ]
